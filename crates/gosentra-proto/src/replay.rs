@@ -15,6 +15,8 @@ pub fn sequence(global: u32, local: u16) -> u64 {
 #[derive(Debug, Clone, Copy)]
 pub struct ReplayWindow {
     highest: u64,
+    /// The highest number ever accepted; a rollback does not lower it.
+    peak: u64,
     /// Bit `n` is set when `highest - n` has been seen.
     seen: u64,
 }
@@ -33,12 +35,18 @@ impl ReplayWindow {
     pub fn starting_at(highest: u64) -> ReplayWindow {
         ReplayWindow {
             highest,
+            peak: highest,
             seen: u64::MAX,
         }
     }
 
     pub fn highest(&self) -> u64 {
         self.highest
+    }
+
+    /// The value to persist: [`ReplayWindow::starting_at`] it after a restart.
+    pub fn peak(&self) -> u64 {
+        self.peak
     }
 
     /// Records `seq` in the middle of a session. Returns `false` if it has been
@@ -53,6 +61,7 @@ impl ReplayWindow {
             };
             self.seen = kept | 1;
             self.highest = seq;
+            self.peak = self.peak.max(seq);
             return true;
         }
         let behind = self.highest - seq;
@@ -64,13 +73,18 @@ impl ReplayWindow {
     }
 
     /// Like [`ReplayWindow::accept`], for the first message of a connection. If
-    /// no other connection of the agent is live, a counter that went back by at
-    /// most [`ROLLBACK`] is taken as well.
+    /// no other connection of the agent is live, a counter at most [`ROLLBACK`]
+    /// below the peak is taken as well. Measured from the peak, so that
+    /// rollbacks cannot be chained.
     pub fn accept_first(&mut self, seq: u64, agent_is_live: bool) -> First {
         if self.accept(seq) {
             First::Accepted
-        } else if !agent_is_live && self.highest - seq <= ROLLBACK {
-            *self = ReplayWindow::starting_at(seq);
+        } else if !agent_is_live && self.peak - seq <= ROLLBACK {
+            let peak = self.peak;
+            *self = ReplayWindow {
+                peak,
+                ..ReplayWindow::starting_at(seq)
+            };
             First::RolledBack
         } else {
             First::Refused
@@ -133,6 +147,23 @@ mod tests {
         assert_eq!(w.accept_first(40_000, false), First::RolledBack);
         assert!(!w.accept(40_000) && !w.accept(39_999));
         assert!(w.accept(40_001));
+    }
+
+    #[test]
+    fn rollbacks_cannot_be_chained() {
+        let mut w = ReplayWindow::starting_at(50_000);
+        assert_eq!(w.peak(), 50_000);
+        assert_eq!(w.accept_first(30_000, false), First::RolledBack);
+        assert_eq!(w.accept_first(29_999, false), First::Refused);
+        assert_eq!((w.highest(), w.peak()), (30_000, 50_000));
+        assert!(w.accept(30_001));
+        assert_eq!(w.peak(), 50_000);
+        assert!(w.accept(50_001));
+        assert_eq!(w.peak(), 50_001);
+
+        // What a restarted manager rebuilds from the persisted peak.
+        let mut rebuilt = ReplayWindow::starting_at(w.peak());
+        assert_eq!(rebuilt.accept_first(45_000, false), First::RolledBack);
     }
 
     proptest! {
