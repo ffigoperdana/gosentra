@@ -4,10 +4,12 @@
 //! forward whenever the runtime waits for a socket, so `freeze_clock` turns that
 //! off: time then moves only when a test calls `advance`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use axum::Router;
@@ -21,12 +23,14 @@ use flate2::write::GzEncoder;
 use gosentra_store::{
     BatchLimits, BatchTotals, InsertError, Row, VlogsClient, VlogsError, run_batcher,
 };
+use metrics::{
+    Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
+};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::fmt::MakeWriter;
 
 const INSERT: &str =
     "/insert/jsonline?_stream_fields=agent_name,source,type&_time_field=_time&_msg_field=_msg";
@@ -61,6 +65,8 @@ struct Fake {
     url: String,
     script: Arc<Script>,
     seen: mpsc::UnboundedReceiver<Seen>,
+    /// The requests taken with `request`.
+    received: usize,
 }
 
 impl Fake {
@@ -76,7 +82,12 @@ impl Fake {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new().fallback(answer).with_state(script.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        Fake { url, script, seen }
+        Fake {
+            url,
+            script,
+            seen,
+            received: 0,
+        }
     }
 
     fn answer_with(&self, reply: Reply) {
@@ -88,7 +99,9 @@ impl Fake {
     }
 
     async fn request(&mut self) -> Seen {
-        within(self.seen.recv()).await.unwrap()
+        let request = within(self.seen.recv()).await.unwrap();
+        self.received += 1;
+        request
     }
 
     /// Fails if a request arrives during a short real pause.
@@ -148,6 +161,16 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
     }
 }
 
+/// Waits in real time until `done`.
+async fn until(done: impl Fn() -> bool) {
+    within(async {
+        while !done() {
+            real_sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+}
+
 /// Stops the clock until the returned value is dropped. tokio does not advance a
 /// paused clock on its own while a blocking task is running.
 fn freeze_clock() -> std::sync::mpsc::Sender<()> {
@@ -163,10 +186,85 @@ async fn advance(millis: u64) {
     tokio::time::advance(Duration::from_millis(millis)).await;
 }
 
+/// A `DebuggingRecorder` that also counts how often `gosentra_vlogs_up` is set
+/// to 0. The batcher does that once at its start, and then after each failed try
+/// right before the pause, with nothing awaited in between. So a test that sees
+/// the count go up knows that the pause has begun.
+struct Watch {
+    inner: DebuggingRecorder,
+    downs: Arc<AtomicUsize>,
+}
+
+impl Watch {
+    fn new() -> Watch {
+        Watch {
+            inner: DebuggingRecorder::new(),
+            downs: Arc::default(),
+        }
+    }
+}
+
+struct WatchedUp {
+    inner: Gauge,
+    downs: Arc<AtomicUsize>,
+}
+
+impl GaugeFn for WatchedUp {
+    fn increment(&self, value: f64) {
+        self.inner.increment(value);
+    }
+
+    fn decrement(&self, value: f64) {
+        self.inner.decrement(value);
+    }
+
+    fn set(&self, value: f64) {
+        self.inner.set(value);
+        if value == 0.0 {
+            self.downs.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Recorder for Watch {
+    fn describe_counter(&self, name: KeyName, unit: Option<Unit>, text: SharedString) {
+        self.inner.describe_counter(name, unit, text);
+    }
+
+    fn describe_gauge(&self, name: KeyName, unit: Option<Unit>, text: SharedString) {
+        self.inner.describe_gauge(name, unit, text);
+    }
+
+    fn describe_histogram(&self, name: KeyName, unit: Option<Unit>, text: SharedString) {
+        self.inner.describe_histogram(name, unit, text);
+    }
+
+    fn register_counter(&self, key: &Key, metadata: &Metadata<'_>) -> Counter {
+        self.inner.register_counter(key, metadata)
+    }
+
+    fn register_gauge(&self, key: &Key, metadata: &Metadata<'_>) -> Gauge {
+        let inner = self.inner.register_gauge(key, metadata);
+        if key.name() != "gosentra_vlogs_up" {
+            return inner;
+        }
+        Gauge::from_arc(Arc::new(WatchedUp {
+            inner,
+            downs: self.downs.clone(),
+        }))
+    }
+
+    fn register_histogram(&self, key: &Key, metadata: &Metadata<'_>) -> Histogram {
+        self.inner.register_histogram(key, metadata)
+    }
+}
+
 /// Passes one retry pause of `millis` and returns the request that follows.
-async fn retry_after(fake: &mut Fake, millis: u64) -> Seen {
-    // Lets the batcher read the answer and start its pause.
-    fake.expect_quiet().await;
+/// Every request before it must have failed, and `watch` must be the recorder.
+async fn retry_after(fake: &mut Fake, watch: &Watch, millis: u64) -> Seen {
+    // One more than the failed tries: the batcher's start.
+    let downs = fake.received + 1;
+    until(|| watch.downs.load(Ordering::SeqCst) >= downs).await;
     advance(millis - 10).await;
     fake.expect_quiet().await;
     advance(20).await;
@@ -209,6 +307,7 @@ struct Batcher {
 
 impl Batcher {
     fn start(client: VlogsClient, limits: BatchLimits, capacity: usize) -> Batcher {
+        capture_logs();
         let (rows, receiver) = mpsc::channel(capacity);
         let give_up = CancellationToken::new();
         let task = tokio::spawn(run_batcher(receiver, client, limits, give_up.clone()));
@@ -277,22 +376,30 @@ impl Metrics {
     }
 }
 
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl Log {
-    fn lines_with(&self, text: &str) -> Vec<String> {
-        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
-        log.lines()
-            .filter(|line| line.contains(text))
-            .map(str::to_owned)
-            .collect()
-    }
+thread_local! {
+    /// What was logged on this thread.
+    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-impl Write for Log {
+/// Sends the logs of all tests to the buffer of the logging thread. There is one
+/// subscriber for the whole process, set before any batcher runs: with one per
+/// test, a test without it can reach a log call first, and tracing then keeps
+/// that call switched off for the others.
+fn capture_logs() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing_subscriber::fmt()
+            .with_writer(|| LogWriter)
+            .with_ansi(false)
+            .init();
+    });
+}
+
+struct LogWriter;
+
+impl Write for LogWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        LOGGED.with_borrow_mut(|log| log.extend_from_slice(bytes));
         Ok(bytes.len())
     }
 
@@ -301,12 +408,13 @@ impl Write for Log {
     }
 }
 
-impl<'a> MakeWriter<'a> for Log {
-    type Writer = Log;
-
-    fn make_writer(&'a self) -> Log {
-        self.clone()
-    }
+/// The lines logged on this thread that contain `text`.
+fn logged(text: &str) -> Vec<String> {
+    let log = LOGGED.with_borrow(|log| String::from_utf8(log.clone()).unwrap());
+    log.lines()
+        .filter(|line| line.contains(text))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn gzip(text: &str) -> bytes::Bytes {
@@ -357,8 +465,11 @@ async fn a_path_prefix_is_kept() {
 #[tokio::test]
 async fn only_400_and_413_reject_a_batch() {
     let unsupported = "unsupported path requested: \"/x/insert/jsonline\"";
+    let prefix = "missing -http.pathPrefix=\"/logs\" in the requested path \"/insert/jsonline\"";
+    let disabled = "requests to /insert/* are disabled with -insert.disable command-line flag";
     // A real parse error quotes the line, which an attacker writes.
-    let quoting = "cannot process jsonline request; line contents: \"unsupported path requested\"";
+    let quoting = "cannot process jsonline request; line contents: \"unsupported path requested \
+                   missing -http.pathPrefix= requests to /insert/* are disabled\"";
     let cases = [
         (Reply::Status(200, ""), "stored"),
         (Reply::Status(204, ""), "stored"),
@@ -366,6 +477,8 @@ async fn only_400_and_413_reject_a_batch() {
         (Reply::Status(400, quoting), "rejected"),
         (Reply::Status(413, "too big"), "rejected"),
         (Reply::Status(400, unsupported), "unavailable"),
+        (Reply::Status(400, prefix), "unavailable"),
+        (Reply::Status(400, disabled), "unavailable"),
         (Reply::Status(401, ""), "unavailable"),
         (Reply::Status(404, ""), "unavailable"),
         (Reply::Status(429, ""), "unavailable"),
@@ -390,9 +503,11 @@ async fn only_400_and_413_reject_a_batch() {
 
 #[tokio::test]
 async fn a_server_that_is_not_there_is_unavailable() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    // Bound but not listening: connections are refused, and nothing else can
+    // take the port while the test runs.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
     let client = VlogsClient::new(&url).unwrap();
     let Err(InsertError::Unavailable(reason)) = client.insert(gzip("{}")).await else {
         panic!("not unavailable");
@@ -410,6 +525,40 @@ async fn the_body_of_an_error_is_cut() {
     };
     assert_eq!(status, 400);
     assert_eq!(body.chars().count(), 300);
+}
+
+/// Answers one request with `status` and a body that ends before its length.
+fn cut_off_answer(status: &'static str) -> VlogsClient {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let _ = peer.read(&mut request).unwrap();
+        let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 100\r\n\r\ncannot");
+        peer.write_all(answer.as_bytes()).unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        // Closing with unread data would reset the connection.
+        let _ = io::copy(&mut peer, &mut io::sink());
+    });
+    VlogsClient::new(&url).unwrap()
+}
+
+#[tokio::test]
+async fn a_400_with_an_unreadable_body_is_unavailable() {
+    let client = cut_off_answer("400 Bad Request");
+    let result = within(client.insert(gzip("{}"))).await;
+    assert!(
+        matches!(&result, Err(InsertError::Unavailable(reason)) if reason.contains("400")),
+        "{result:?}"
+    );
+    // 413 says enough by itself.
+    let client = cut_off_answer("413 Content Too Large");
+    let result = within(client.insert(gzip("{}"))).await;
+    assert!(
+        matches!(&result, Err(InsertError::Rejected { status: 413, .. })),
+        "{result:?}"
+    );
 }
 
 #[tokio::test]
@@ -474,8 +623,8 @@ async fn sends_a_full_batch_at_once() {
     assert_eq!(request.uri, INSERT);
     assert_eq!(request.encoding.as_deref(), Some("gzip"));
     assert_eq!(request.body, lines(0..1000));
+    until(|| held(&batcher.guard) == 0).await;
     fake.expect_quiet().await;
-    assert_eq!(held(&batcher.guard), 0);
 
     let totals = batcher.close().await;
     assert_eq!((totals.stored, totals.dropped), (1000, 0));
@@ -531,55 +680,50 @@ async fn splits_by_rows_and_bytes() {
 
 #[tokio::test]
 async fn retries_until_available() {
-    let recorder = DebuggingRecorder::new();
-    let mut metrics = Metrics::new(&recorder);
-    let _recorder = metrics::set_default_local_recorder(&recorder);
-    let log = Log::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(log.clone())
-        .with_ansi(false)
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
+    let watch = Watch::new();
+    let mut metrics = Metrics::new(&watch.inner);
+    let _recorder = metrics::set_default_local_recorder(&watch);
     let _clock = freeze_clock();
 
     let mut fake = Fake::start(&[BUSY, BUSY], OK).await;
     let batcher = Batcher::start(fake.client(), limits(3), 10);
     batcher.send(0..3).await;
     assert_eq!(fake.request().await.body, lines(0..3));
-    assert_eq!(retry_after(&mut fake, 500).await.body, lines(0..3));
+    assert_eq!(retry_after(&mut fake, &watch, 500).await.body, lines(0..3));
     assert_eq!(metrics.read()["gosentra_vlogs_up"], 0);
-    assert_eq!(retry_after(&mut fake, 1000).await.body, lines(0..3));
+    assert_eq!(retry_after(&mut fake, &watch, 1000).await.body, lines(0..3));
 
     batcher.send(3..6).await;
     assert_eq!(fake.request().await.body, lines(3..6));
-    fake.expect_quiet().await;
-    assert_eq!(metrics.read()["gosentra_vlogs_up"], 1);
     let totals = batcher.close().await;
     assert_eq!((totals.stored, totals.dropped), (6, 0));
 
     let values = metrics.read();
+    assert_eq!(values["gosentra_vlogs_up"], 1);
     assert_eq!(values["gosentra_events_stored_total{nginx}"], 6);
     assert!(!values.contains_key("gosentra_events_dropped_total{rejected}"));
     assert_eq!(values["gosentra_vlogs_retries_total"], 2);
 
     // Once per outage, not once per try.
-    let down = log.lines_with("VictoriaLogs is unavailable");
+    let down = logged("VictoriaLogs is unavailable");
     assert_eq!(down.len(), 1, "{down:?}");
     assert!(down[0].contains("WARN") && down[0].contains("try later"));
-    let up = log.lines_with("VictoriaLogs is available again");
+    let up = logged("VictoriaLogs is available again");
     assert_eq!(up.len(), 1, "{up:?}");
     assert!(up[0].contains("INFO"));
 }
 
 #[tokio::test]
 async fn the_pause_doubles_up_to_five_seconds() {
+    let watch = Watch::new();
+    let _recorder = metrics::set_default_local_recorder(&watch);
     let _clock = freeze_clock();
     let mut fake = Fake::start(&[], BUSY).await;
     let batcher = Batcher::start(fake.client(), limits(1), 10);
     batcher.send(0..1).await;
     fake.request().await;
     for pause in [500, 1000, 2000, 4000, 5000, 5000] {
-        retry_after(&mut fake, pause).await;
+        retry_after(&mut fake, &watch, pause).await;
     }
     assert_eq!(batcher.give_up().await.dropped, 1);
 }
@@ -601,23 +745,26 @@ async fn up_stays_zero_until_the_first_answer() {
 
 #[tokio::test]
 async fn keeps_the_guard_until_stored() {
+    let watch = Watch::new();
+    let _recorder = metrics::set_default_local_recorder(&watch);
     let _clock = freeze_clock();
     let mut fake = Fake::start(&[], BUSY).await;
     let batcher = Batcher::start(fake.client(), limits(3), 10);
     batcher.send(0..3).await;
     fake.request().await;
-    retry_after(&mut fake, 500).await;
+    retry_after(&mut fake, &watch, 500).await;
     assert_eq!(held(&batcher.guard), 3);
 
     fake.answer_with(OK);
-    retry_after(&mut fake, 1000).await;
-    fake.expect_quiet().await;
-    assert_eq!(held(&batcher.guard), 0);
+    retry_after(&mut fake, &watch, 1000).await;
+    until(|| held(&batcher.guard) == 0).await;
     assert_eq!(batcher.close().await.stored, 3);
 }
 
 #[tokio::test]
 async fn rows_wait_in_the_channel_while_a_batch_is_retried() {
+    let watch = Watch::new();
+    let _recorder = metrics::set_default_local_recorder(&watch);
     let _clock = freeze_clock();
     let mut fake = Fake::start(&[], BUSY).await;
     let batcher = Batcher::start(fake.client(), limits(2), 4);
@@ -626,13 +773,13 @@ async fn rows_wait_in_the_channel_while_a_batch_is_retried() {
 
     batcher.send(2..6).await;
     for pause in [500, 1000] {
-        retry_after(&mut fake, pause).await;
+        retry_after(&mut fake, &watch, pause).await;
         assert_eq!(batcher.rows.capacity(), 0);
         assert!(batcher.rows.try_send(row(6, &batcher.guard)).is_err());
     }
 
     fake.answer_with(OK);
-    assert_eq!(retry_after(&mut fake, 2000).await.body, lines(0..2));
+    assert_eq!(retry_after(&mut fake, &watch, 2000).await.body, lines(0..2));
     assert_eq!(fake.request().await.body, lines(2..4));
     assert_eq!(fake.request().await.body, lines(4..6));
     assert_eq!(batcher.close().await.stored, 6);
@@ -643,12 +790,6 @@ async fn rejected_batch_is_counted_and_skipped() {
     let recorder = DebuggingRecorder::new();
     let mut metrics = Metrics::new(&recorder);
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let log = Log::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(log.clone())
-        .with_ansi(false)
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
 
     let mut fake = Fake::start(&[BAD], OK).await;
     let batcher = Batcher::start(fake.client(), limits(3), 10);
@@ -665,7 +806,7 @@ async fn rejected_batch_is_counted_and_skipped() {
     assert_eq!(values["gosentra_events_dropped_total{rejected}"], 3);
     assert_eq!(values["gosentra_events_stored_total{nginx}"], 3);
     assert_eq!(values["gosentra_vlogs_up"], 1);
-    let warned = log.lines_with("VictoriaLogs rejected a batch");
+    let warned = logged("VictoriaLogs rejected a batch");
     assert_eq!(warned.len(), 1, "{warned:?}");
     for part in ["WARN", "status=400", "rows=3", "cannot process jsonline"] {
         assert!(warned[0].contains(part), "{part}: {warned:?}");
@@ -674,20 +815,35 @@ async fn rejected_batch_is_counted_and_skipped() {
 
 #[tokio::test]
 async fn wrong_path_is_retried_not_dropped() {
+    let watch = Watch::new();
+    let _recorder = metrics::set_default_local_recorder(&watch);
     let _clock = freeze_clock();
     let unsupported = Reply::Status(400, "unsupported path requested: \"/nope\"");
-    let mut fake = Fake::start(&[Reply::Status(404, ""), unsupported], OK).await;
+    let prefix = Reply::Status(
+        400,
+        "missing -http.pathPrefix=\"/logs\" in the requested path",
+    );
+    let disabled = Reply::Status(
+        400,
+        "requests to /insert/* are disabled with -insert.disable",
+    );
+    let replies = [Reply::Status(404, ""), unsupported, prefix, disabled];
+    let mut fake = Fake::start(&replies, OK).await;
     let batcher = Batcher::start(fake.client(), limits(2), 10);
     batcher.send(0..2).await;
     fake.request().await;
-    retry_after(&mut fake, 500).await;
-    assert_eq!(retry_after(&mut fake, 1000).await.body, lines(0..2));
+    for pause in [500, 1000, 2000] {
+        retry_after(&mut fake, &watch, pause).await;
+    }
+    assert_eq!(retry_after(&mut fake, &watch, 4000).await.body, lines(0..2));
     let totals = batcher.close().await;
     assert_eq!((totals.stored, totals.dropped), (2, 0));
 }
 
 #[tokio::test]
 async fn closing_the_channel_flushes() {
+    let watch = Watch::new();
+    let _recorder = metrics::set_default_local_recorder(&watch);
     let _clock = freeze_clock();
     let mut fake = Fake::start(&[BUSY, BUSY, BUSY], OK).await;
     let batcher = Batcher::start(fake.client(), limits(2), 10);
@@ -695,7 +851,10 @@ async fn closing_the_channel_flushes() {
     drop(batcher.rows);
     fake.request().await;
     for pause in [500, 1000, 2000] {
-        assert_eq!(retry_after(&mut fake, pause).await.body, lines(0..2));
+        assert_eq!(
+            retry_after(&mut fake, &watch, pause).await.body,
+            lines(0..2)
+        );
     }
     assert_eq!(fake.request().await.body, lines(2..4));
     // The last batch does not wait for more rows.
@@ -710,12 +869,6 @@ async fn give_up_reports_unsent_rows() {
     let recorder = DebuggingRecorder::new();
     let mut metrics = Metrics::new(&recorder);
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let log = Log::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(log.clone())
-        .with_ansi(false)
-        .finish();
-    let _subscriber = tracing::subscriber::set_default(subscriber);
     // The clock stands still: giving up must not need the pause to end.
     let _clock = freeze_clock();
 
@@ -730,7 +883,7 @@ async fn give_up_reports_unsent_rows() {
     let values = metrics.read();
     assert_eq!(values["gosentra_events_dropped_total{shutdown}"], 5);
     assert_eq!(values["gosentra_events_stored_total{nginx}"], 2);
-    let warned = log.lines_with("unstored rows are dropped");
+    let warned = logged("unstored rows are dropped");
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains("rows=5"), "{warned:?}");
 }

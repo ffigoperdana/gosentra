@@ -25,9 +25,15 @@ const QUERY_PATH: &str = "select/logsql/query";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of an error answer is kept; it can quote a whole log line.
 const ERROR_BODY_CHARS: usize = 300;
-/// VictoriaLogs answers a path it does not know with 400, not 404. Only the
-/// start of an answer is compared, as a parse error quotes the line.
-const UNKNOWN_PATH: &str = "unsupported path requested";
+/// How VictoriaLogs starts a 400 that is about the address or its own flags, not
+/// about the batch: an unknown path, a missing `-http.pathPrefix`, and
+/// `-insert.disable`. Only the start of an answer is compared, as a parse error
+/// quotes the line.
+const NOT_THE_BATCH: [&str; 3] = [
+    "unsupported path requested",
+    "missing -http.pathPrefix=",
+    "requests to /insert/* are disabled",
+];
 const FIRST_PAUSE: Duration = Duration::from_millis(500);
 const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
@@ -110,8 +116,14 @@ impl VlogsClient {
             return Ok(());
         }
         let status = status.as_u16();
-        let body = excerpt(response).await;
-        if matches!(status, 400 | 413) && !body.starts_with(UNKNOWN_PATH) {
+        let (body, cut_off) = excerpt(response).await;
+        let rejected = match status {
+            // Without the whole answer a wrong address looks like a bad batch.
+            400 => !cut_off && !NOT_THE_BATCH.iter().any(|start| body.starts_with(start)),
+            413 => true,
+            _ => false,
+        };
+        if rejected {
             Err(InsertError::Rejected { status, body })
         } else {
             Err(InsertError::Unavailable(format!("status {status}: {body}")))
@@ -131,7 +143,7 @@ impl VlogsClient {
         if !status.is_success() {
             return Err(VlogsError::Status {
                 status: status.as_u16(),
-                body: excerpt(response).await,
+                body: excerpt(response).await.0,
             });
         }
         let body = response
@@ -157,21 +169,27 @@ fn describe(error: reqwest::Error) -> String {
     text
 }
 
-/// The start of an error answer, without reading all of a long one.
-async fn excerpt(mut response: Response) -> String {
+/// The start of an error answer, without reading all of a long one, and whether
+/// reading it failed.
+async fn excerpt(mut response: Response) -> (String, bool) {
     let mut body = Vec::new();
+    let mut cut_off = false;
     // A character takes at most four bytes.
     while body.len() < 4 * ERROR_BODY_CHARS {
         match response.chunk().await {
             Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-            // The status is what matters; keep what arrived.
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(_) => {
+                cut_off = true;
+                break;
+            }
         }
     }
-    String::from_utf8_lossy(&body)
+    let start = String::from_utf8_lossy(&body)
         .chars()
         .take(ERROR_BODY_CHARS)
-        .collect()
+        .collect();
+    (start, cut_off)
 }
 
 /// One event on its way to VictoriaLogs.
@@ -302,7 +320,8 @@ impl Link {
 /// Closing the channel flushes every row and then returns. `give_up` returns at
 /// once and counts the rows that are not stored as dropped. It closes the
 /// channel: a send that fails from then on hands the row back, and the sender
-/// has to count it.
+/// has to count it. A sender that still holds a `reserve` permit delays the
+/// return until it sends or drops the permit; plain `send` does not.
 pub async fn run_batcher<G: Send + 'static>(
     mut rows: mpsc::Receiver<Row<G>>,
     client: VlogsClient,
