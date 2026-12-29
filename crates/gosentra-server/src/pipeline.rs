@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gosentra_decode::{Geo, GeoIp, SourceMap, TrustedProxies};
@@ -22,8 +23,13 @@ use crate::row::build_row;
 use crate::spike::SpikeState;
 
 /// How many rows may wait for the batcher. Few, because the room of a line
-/// counts its raw text, while its row can be about four times as large.
+/// counts its raw text, while a control character takes six bytes in its row.
+/// With at most 250 kB for each row, these are about 32 MB.
 pub const WAITING_ROWS: usize = 128;
+
+/// What the pipeline counts dropped lines under, in
+/// `gosentra_events_dropped_total`.
+pub const DROP_REASON: &str = "shutdown";
 
 /// How often an agent is reported whose lines name a proxy as the client.
 const PROXY_WARNING_PERIOD: Duration = Duration::from_secs(60 * 60);
@@ -57,34 +63,37 @@ impl Pipeline {
     /// Turns `events` into `rows` until all senders of events are gone.
     ///
     /// After `give_up`, or if the batcher is gone, it only counts the lines that
-    /// are left as dropped, and returns their number. It then takes no more
-    /// events.
+    /// are left as dropped, and takes no more events. It adds each of them to
+    /// `lost` at once, for a caller who cannot wait for the end.
     pub async fn run(
         mut self,
         mut events: mpsc::UnboundedReceiver<IngestEvent>,
         rows: mpsc::Sender<Row<QueueRoom>>,
         give_up: CancellationToken,
-    ) -> u64 {
-        let dropped = counter!("gosentra_events_dropped_total", "reason" => "shutdown");
-        let mut unsent = 0;
+        lost: Arc<AtomicU64>,
+    ) {
+        let dropped = counter!("gosentra_events_dropped_total", "reason" => DROP_REASON);
+        let count_dropped = || {
+            dropped.increment(1);
+            lost.fetch_add(1, Ordering::Relaxed);
+        };
         while let Some(Some(event)) = give_up.run_until_cancelled(events.recv()).await {
+            log_event(&event);
             let Some(log) = self.accept(event) else {
                 continue;
             };
             if let Err(_row) = rows.send(self.row(log)).await {
-                dropped.increment(1);
-                unsent += 1;
+                count_dropped();
                 break;
             }
         }
         events.close();
+        // Without logging them, as there is only a second for all.
         while let Some(event) = events.recv().await {
             if let Some(_log) = self.accept(event) {
-                dropped.increment(1);
-                unsent += 1;
+                count_dropped();
             }
         }
-        unsent
     }
 
     /// Counts an event and returns it if it is a line to store.
@@ -96,21 +105,12 @@ impl Pipeline {
                 component,
                 room: _room,
             } => {
-                debug!(?agent_id, ?component, "state row");
                 counter!("gosentra_events_received_total", "mq" => "5").increment(1);
                 counter!("gosentra_events_ignored_total", "mq" => "5").increment(1);
                 self.state.count_state_row(agent_id, component);
                 return None;
             }
         };
-        // Messages may hold credentials, so none is logged above this level.
-        debug!(
-            agent_id = ?log.agent_id,
-            mq = ?log.mq,
-            location = ?log.location,
-            message = ?String::from_utf8_lossy(&log.message),
-            "event"
-        );
         counter!("gosentra_events_received_total", "mq" => queue).increment(1);
         if queue != LOGCOLLECTOR || log.message.is_empty() {
             counter!("gosentra_events_ignored_total", "mq" => queue).increment(1);
@@ -177,6 +177,24 @@ impl Pipeline {
     }
 }
 
+/// Messages may hold credentials, so none is logged above this level.
+fn log_event(event: &IngestEvent) {
+    match event {
+        IngestEvent::Log(log) => debug!(
+            agent_id = ?log.agent_id,
+            mq = ?log.mq,
+            location = ?log.location,
+            message = ?String::from_utf8_lossy(&log.message),
+            "event"
+        ),
+        IngestEvent::RsyncState {
+            agent_id,
+            component,
+            ..
+        } => debug!(?agent_id, ?component, "state row"),
+    }
+}
+
 /// The queue that log lines come in.
 const LOGCOLLECTOR: &str = "1";
 
@@ -209,7 +227,9 @@ mod tests {
 
     use super::*;
     use crate::fake_vlogs::FakeVlogs;
-    use crate::testutil::{Agent, Metrics, Server, logged, mmdb, until, within};
+    use crate::testutil::{
+        Agent, Metrics, Server, capture_debug_logs, logged, mmdb, until, within,
+    };
 
     /// Addresses that the test database places in London.
     const LONDON_PROXY: &str = "81.2.69.142";
@@ -221,7 +241,9 @@ mod tests {
         vlogs: FakeVlogs,
         state: SpikeState,
         give_up: CancellationToken,
-        pipeline: JoinHandle<u64>,
+        /// How many lines the pipeline has dropped.
+        lost: Arc<AtomicU64>,
+        pipeline: JoinHandle<()>,
         batcher: JoinHandle<BatchTotals>,
     }
 
@@ -233,7 +255,7 @@ mod tests {
             let (server, events) = Server::start().await;
             let state = SpikeState::new(server.handle.clone(), server.agents.clone());
             let (sender, receiver) = mpsc::channel(WAITING_ROWS);
-            let give_up = CancellationToken::new();
+            let (give_up, lost) = (CancellationToken::new(), Arc::default());
             let limits = BatchLimits {
                 rows,
                 wait: Duration::from_millis(50),
@@ -241,13 +263,15 @@ mod tests {
             };
             let batcher = run_batcher(receiver, client, limits, give_up.clone());
             let pipeline = pipeline(state.clone());
+            let pipeline = pipeline.run(events, sender, give_up.clone(), Arc::clone(&lost));
             Rig {
                 server,
                 vlogs,
                 state,
-                pipeline: tokio::spawn(pipeline.run(events, sender, give_up.clone())),
+                pipeline: tokio::spawn(pipeline),
                 batcher: tokio::spawn(batcher),
                 give_up,
+                lost,
             }
         }
 
@@ -259,8 +283,9 @@ mod tests {
         /// many lines the pipeline dropped and what became of the rows.
         async fn finish(self) -> (u64, BatchTotals) {
             self.server.stop().await;
-            let unsent = within(self.pipeline).await.unwrap();
-            (unsent, within(self.batcher).await.unwrap())
+            within(self.pipeline).await.unwrap();
+            let totals = within(self.batcher).await.unwrap();
+            (self.lost.load(Ordering::Relaxed), totals)
         }
     }
 
@@ -488,22 +513,28 @@ mod tests {
         send_lines(&mut agent).await;
         agent.disconnect().await;
         until(|| rig.vlogs.requests() == 1).await;
+        let received = "gosentra_events_received_total{mq=\"1\"}";
+        let taken = 10 + WAITING_ROWS + 1;
+        until(|| metrics.get(received) == Some(taken as f64)).await;
         let (handle, give_up) = (rig.server.handle.clone(), rig.give_up.clone());
         rig.server.stop().await;
         assert!(!rig.pipeline.is_finished() && !rig.batcher.is_finished());
 
+        // Logging each line would take the time that counting them needs.
+        let _debug = capture_debug_logs();
         give_up.cancel();
-        let unsent = within(rig.pipeline).await.unwrap();
+        within(rig.pipeline).await.unwrap();
+        assert_eq!(logged("DEBUG gosentra::pipeline"), [""; 0]);
+        let unsent = rig.lost.load(Ordering::Relaxed);
         let totals = within(rig.batcher).await.unwrap();
-        // At least what did not fit into the batch and the channel.
-        assert!(unsent >= (LINES - 10 - WAITING_ROWS - 1) as u64, "{unsent}");
+        // At least what the pipeline had not taken yet.
+        assert!(unsent >= (LINES - taken) as u64, "{unsent}");
         assert_eq!(unsent + totals.unsent, LINES as u64);
         assert_eq!(totals.stored, 0);
         assert_eq!(handle.queue_bytes(), 0);
         let get = |series| metrics.get(series);
         let dropped = "gosentra_events_dropped_total{reason=\"shutdown\"}";
         assert_eq!(get(dropped), Some(LINES as f64));
-        let received = "gosentra_events_received_total{mq=\"1\"}";
         assert_eq!(get(received), Some(LINES as f64));
         assert_eq!(get("gosentra_events_ignored_total{mq=\"8\"}"), Some(1.0));
     }
@@ -516,7 +547,8 @@ mod tests {
         agent.send("1:/srv/a.log:hello").await;
         until(|| rig.vlogs.requests() == 1).await;
         rig.give_up.cancel();
-        assert_eq!(within(rig.pipeline).await.unwrap(), 0);
+        within(rig.pipeline).await.unwrap();
+        assert_eq!(rig.lost.load(Ordering::Relaxed), 0);
         assert_eq!(within(rig.batcher).await.unwrap().unsent, 1);
         // Nobody would take what it sends.
         agent.closed().await;
@@ -531,7 +563,8 @@ mod tests {
         rig.batcher.abort();
         assert!(within(rig.batcher).await.unwrap_err().is_cancelled());
         agent.send("1:/srv/a.log:hello").await;
-        assert_eq!(within(rig.pipeline).await.unwrap(), 1);
+        within(rig.pipeline).await.unwrap();
+        assert_eq!(rig.lost.load(Ordering::Relaxed), 1);
         let dropped = metrics.get("gosentra_events_dropped_total{reason=\"shutdown\"}");
         assert_eq!(dropped, Some(1.0));
     }

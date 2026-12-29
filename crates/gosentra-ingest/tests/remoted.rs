@@ -59,7 +59,7 @@ struct Server {
     handle: RemotedHandle,
     events: UnboundedReceiver<IngestEvent>,
     shutdown: CancellationToken,
-    task: JoinHandle<()>,
+    task: JoinHandle<u64>,
 }
 
 async fn start() -> Server {
@@ -270,13 +270,14 @@ impl Server {
     }
 
     /// Cancels the server and requires `run` to return without using up the
-    /// time that sessions have to drain.
-    async fn stop(&mut self) {
+    /// time that sessions have to drain. Returns what `run` does, the number of
+    /// events lost since then.
+    async fn stop(&mut self) -> u64 {
         self.shutdown.cancel();
         timeout(Duration::from_secs(3), &mut self.task)
             .await
             .expect("run did not return")
-            .unwrap();
+            .unwrap()
     }
 }
 
@@ -1759,7 +1760,7 @@ async fn shutdown_loses_nothing_from_a_busy_agent() {
     assert!(sent > 2 * SMALL_QUEUE_EVENTS, "only {sent} lines");
     server.assert_next_lines(0..sent).await;
     server.assert_no_more_events().await;
-    server.stop().await;
+    assert_eq!(server.stop().await, 0);
 }
 
 #[tokio::test]
@@ -1793,6 +1794,28 @@ async fn shutdown_closes_a_waiting_connection_without_an_ack() {
     server.assert_next_lines(0..8).await;
     server.assert_no_more_events().await;
     assert_eq!(dropped_events(&recorder, "unacknowledged"), 2);
+    assert_eq!(server.stop().await, 2);
+}
+
+/// Before the shutdown, `/metrics` shows them.
+#[tokio::test]
+async fn run_returns_the_events_lost_since_the_shutdown() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start().await;
+    let mut agent = server.start_agent().await;
+    agent.send(b"no event").await;
+    assert_next_reply_is_pong(&mut agent).await;
+    assert_eq!(dropped_events(&recorder, "malformed"), 1);
+
+    server.shutdown.cancel();
+    assert_eq!(agent.recv().await, None);
+    agent.send(b"no event").await;
+    // Cannot be opened, and nothing after it is trusted.
+    agent.send_raw_frame(b"!001!:garbage").await;
+    drop(agent);
+    assert_eq!(server.stop().await, 2);
+    assert_eq!(dropped_events(&recorder, "undecodable"), 1);
 }
 
 /// Nothing takes events, so the session cannot be drained.
@@ -1816,7 +1839,7 @@ async fn shutdown_cuts_sessions_after_5_seconds() {
     sleep(Duration::from_millis(100)).await;
     assert!(!server.task.is_finished());
     let_time_pass(Duration::from_millis(500)).await;
-    server.stop().await;
+    assert_eq!(server.stop().await, 13);
 
     let log = fs::read_to_string(&log).unwrap();
     assert!(log.contains("cut before they were drained"), "{log}");

@@ -37,6 +37,14 @@ const NOT_THE_BATCH: [&str; 3] = [
 const FIRST_PAUSE: Duration = Duration::from_millis(500);
 const LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
+/// VictoriaLogs did not take the rows.
+const REJECTED: &str = "rejected";
+/// The rows were not stored in time before the server stopped.
+const SHUTDOWN: &str = "shutdown";
+
+/// Every `reason` that `gosentra_events_dropped_total` can have from here.
+pub const DROP_REASONS: [&str; 2] = [REJECTED, SHUTDOWN];
+
 /// Why the client could not be built or a query failed.
 #[derive(Debug, Error)]
 pub enum VlogsError {
@@ -360,14 +368,14 @@ pub async fn run_batcher<G: Send + 'static>(
                     ?body,
                     "VictoriaLogs rejected a batch, its rows are dropped"
                 );
-                counter!("gosentra_events_dropped_total", "reason" => "rejected").increment(count);
+                counter!("gosentra_events_dropped_total", "reason" => REJECTED).increment(count);
                 totals.dropped += count;
             }
             // The channel is closed and empty.
             Some(None) => return totals,
             None => {
                 rows.close();
-                let dropped = counter!("gosentra_events_dropped_total", "reason" => "shutdown");
+                let dropped = counter!("gosentra_events_dropped_total", "reason" => SHUTDOWN);
                 let mut count = (batch.rows.len() + usize::from(next.is_some())) as u64;
                 dropped.increment(count);
                 // `recv` also waits for rows sent on a permit taken earlier. Each

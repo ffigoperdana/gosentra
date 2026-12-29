@@ -20,6 +20,7 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -71,6 +72,29 @@ const DRAIN_BYTES: usize = 8 << 20;
 /// Or after waiting this long for data altogether. Anything that arrives
 /// restarts [`DRAIN_QUIET`], even a ping, which needs no key.
 const DRAIN_WAIT: Duration = Duration::from_secs(10);
+
+/// An event that does not parse.
+const MALFORMED: &str = "malformed";
+/// What else a lost event is counted under, see [`SessionError::drop_reason`].
+const DRAIN_LIMIT: &str = "drain_limit";
+const FAILED: &str = "failed";
+const RECEIVER_GONE: &str = "receiver_gone";
+const REVOKED: &str = "revoked";
+const SHUTDOWN: &str = "shutdown";
+const UNACKNOWLEDGED: &str = "unacknowledged";
+const UNDECODABLE: &str = "undecodable";
+
+/// Every `reason` that `gosentra_events_dropped_total` can have from here.
+pub const DROP_REASONS: [&str; 8] = [
+    DRAIN_LIMIT,
+    FAILED,
+    MALFORMED,
+    RECEIVER_GONE,
+    REVOKED,
+    SHUTDOWN,
+    UNACKNOWLEDGED,
+    UNDECODABLE,
+];
 
 /// Why a connection ended, other than the agent closing it.
 #[derive(Debug, Error)]
@@ -182,13 +206,13 @@ impl SessionError {
     /// What to count an event under that is lost with the connection.
     fn drop_reason(&self) -> &'static str {
         match self {
-            Self::Stopped => "unacknowledged",
-            Self::Revoked => "revoked",
-            Self::Cut => "shutdown",
-            Self::ReceiverGone => "receiver_gone",
-            Self::DrainLimit => "drain_limit",
-            _ if self.is_unopened_message() => "undecodable",
-            _ => "failed",
+            Self::Stopped => UNACKNOWLEDGED,
+            Self::Revoked => REVOKED,
+            Self::Cut => SHUTDOWN,
+            Self::ReceiverGone => RECEIVER_GONE,
+            Self::DrainLimit => DRAIN_LIMIT,
+            _ if self.is_unopened_message() => UNDECODABLE,
+            _ => FAILED,
         }
     }
 
@@ -203,10 +227,6 @@ impl SessionError {
                 | Self::Undecodable { .. }
         )
     }
-}
-
-fn count_dropped_event(reason: &'static str) {
-    metrics::counter!("gosentra_events_dropped_total", "reason" => reason).increment(1);
 }
 
 /// Whether an event is lost with a message. One that does not parse counts.
@@ -354,9 +374,17 @@ pub(crate) struct Service {
     pub(crate) probe_rsync_no_data: bool,
     pub(crate) dump: Option<FrameDump>,
     pub(crate) logs: LogLimits,
+    /// All lost events that were counted.
+    pub(crate) dropped: AtomicU64,
 }
 
 impl Service {
+    fn count_dropped_event(&self, reason: &'static str) {
+        debug_assert!(DROP_REASONS.contains(&reason), "{reason} is not listed");
+        metrics::counter!("gosentra_events_dropped_total", "reason" => reason).increment(1);
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Handles one connection until it ends. `slot` is held until the first
     /// valid message.
     pub(crate) async fn serve(
@@ -392,7 +420,7 @@ impl Service {
                     return Err(err);
                 }
                 if is_event(&first.payload) {
-                    count_dropped_event(err.drop_reason());
+                    self.count_dropped_event(err.drop_reason());
                 }
                 self.count_unhandled(&mut frames, &session.agent, &err)
                     .await;
@@ -640,7 +668,7 @@ impl Service {
         if matches!(err, SessionError::DrainLimit) || err.is_unopened_message() {
             // How many events were lost is not known, but that some may be has
             // to show.
-            count_dropped_event(reason);
+            self.count_dropped_event(reason);
         }
         // A copy, because an older session of the agent may still be drained,
         // and because these messages have not been received properly.
@@ -653,7 +681,7 @@ impl Service {
                 && window.accept(message.seq)
                 && is_event(&message.payload)
             {
-                count_dropped_event(reason);
+                self.count_dropped_event(reason);
             }
         }
     }
@@ -722,7 +750,7 @@ impl Service {
         let event = match parse_event(&message.payload) {
             Ok(event) => event,
             Err(err) => {
-                count_dropped_event("malformed");
+                self.count_dropped_event(MALFORMED);
                 if let Some(suppressed) = self.logs.bad_message.allow() {
                     tracing::warn!(agent_id = ?id, error = ?err, suppressed, "event skipped");
                 }
@@ -773,7 +801,7 @@ impl Service {
             // Silence tells the agent that it is in sync.
             Ok(_) => {}
             Err(err) => {
-                count_dropped_event("malformed");
+                self.count_dropped_event(MALFORMED);
                 if let Some(suppressed) = self.logs.bad_message.allow() {
                     tracing::warn!(agent_id = ?id, error = ?err, suppressed, "rsync message skipped");
                 }
@@ -798,7 +826,7 @@ impl Service {
             let is_queued = self.queue.send(event(room));
             is_queued.then_some(()).ok_or(SessionError::ReceiverGone)
         });
-        queued.inspect_err(|err| count_dropped_event(err.drop_reason()))
+        queued.inspect_err(|err| self.count_dropped_event(err.drop_reason()))
     }
 }
 

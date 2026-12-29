@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -101,6 +102,7 @@ impl Remoted {
                 probe_rsync_no_data: cfg.probe_rsync_no_data,
                 dump,
                 logs: LogLimits::default(),
+                dropped: AtomicU64::new(0),
             }),
         };
         Ok((remoted, receiver))
@@ -119,9 +121,15 @@ impl Remoted {
 
     /// Serves agents until `shutdown` is cancelled. Then it drains the sessions
     /// for at most 5 seconds and ends those that are left.
-    pub async fn run(self, shutdown: CancellationToken) {
+    ///
+    /// Returns how many events were lost since then and counted as dropped, for
+    /// whatever reason. Nobody can read that from the metrics any more.
+    pub async fn run(self, shutdown: CancellationToken) -> u64 {
         let slots = Slots::new(MAX_UNAUTHENTICATED, MAX_PER_ADDRESS);
         let connections = TaskTracker::new();
+        // Of their own, so that no session stops before `lost_before` is read.
+        let stopping = CancellationToken::new();
+        let stop_sessions = stopping.clone().drop_guard();
         while let Some(accepted) = shutdown.run_until_cancelled(self.listener.accept()).await {
             match accepted {
                 Ok((stream, peer)) => {
@@ -130,9 +138,9 @@ impl Remoted {
                         continue;
                     };
                     let service = self.service.clone();
-                    let shutdown = shutdown.clone();
+                    let stopping = stopping.clone();
                     connections.spawn(async move {
-                        if let Err(err) = service.serve(stream, peer, slot, &shutdown).await {
+                        if let Err(err) = service.serve(stream, peer, slot, &stopping).await {
                             err.log(peer, &service.logs);
                         }
                     });
@@ -146,6 +154,9 @@ impl Remoted {
         // Refuses new connections while the sessions are drained.
         drop(self.listener);
 
+        let dropped = &self.service.dropped;
+        let lost_before = dropped.load(Ordering::Relaxed);
+        drop(stop_sessions);
         connections.close();
         if timeout(SHUTDOWN_DRAIN, connections.wait()).await.is_err() {
             let sessions = self.service.registry.cut_all();
@@ -155,6 +166,7 @@ impl Remoted {
             }
             connections.wait().await;
         }
+        dropped.load(Ordering::Relaxed) - lost_before
     }
 }
 

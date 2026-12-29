@@ -21,8 +21,10 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
+use tracing::subscriber::DefaultGuard;
 
 const DATABASE: &str = "gosentra.db";
 
@@ -38,11 +40,18 @@ pub struct Server {
     pub handle: RemotedHandle,
     addr: SocketAddr,
     stop: CancellationToken,
-    task: JoinHandle<()>,
+    running: JoinSet<u64>,
 }
 
 impl Server {
     pub async fn start() -> (Server, UnboundedReceiver<IngestEvent>) {
+        let (mut server, remoted, events) = Server::bind(QueueLimits::default()).await;
+        server.running.spawn(remoted.run(server.stop.clone()));
+        (server, events)
+    }
+
+    /// Leaves it to the caller to run and stop the part that takes messages.
+    pub async fn bind(queue: QueueLimits) -> (Server, Remoted, UnboundedReceiver<IngestEvent>) {
         capture_logs();
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join(DATABASE)).await.unwrap();
@@ -51,24 +60,21 @@ impl Server {
         let cfg = RemotedConfig {
             addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             probe_rsync_no_data: false,
-            queue: QueueLimits::default(),
+            queue,
             idle_timeout: Duration::from_secs(120),
             dump_frames_dir: None,
         };
         let (remoted, events) = Remoted::bind(cfg, agents.clone()).await.unwrap();
-        let (handle, addr) = (remoted.handle(), remoted.local_addr());
-        let stop = CancellationToken::new();
-        let task = tokio::spawn(remoted.run(stop.clone()));
         let server = Server {
             dir,
             store,
             agents,
-            handle,
-            addr,
-            stop,
-            task,
+            handle: remoted.handle(),
+            addr: remoted.local_addr(),
+            stop: CancellationToken::new(),
+            running: JoinSet::new(),
         };
-        (server, events)
+        (server, remoted, events)
     }
 
     pub fn database(&self) -> PathBuf {
@@ -91,18 +97,26 @@ impl Server {
 
     /// Enrolls an agent and connects it.
     pub async fn agent(&self, name: &str) -> Agent {
-        Agent {
-            key: self.enroll(name).await,
-            stream: TcpStream::connect(self.addr).await.unwrap(),
-            sent: 0,
-        }
+        self.connect(self.enroll(name).await, 0).await
+    }
+
+    /// Connects `agent` once more, while its first connection stays open.
+    pub async fn connect_again(&self, agent: &Agent) -> Agent {
+        self.connect(agent.key.clone(), agent.sent).await
+    }
+
+    async fn connect(&self, key: AgentKey, sent: u32) -> Agent {
+        let stream = TcpStream::connect(self.addr).await.unwrap();
+        // What is sent without a pause is there at once.
+        stream.set_nodelay(true).unwrap();
+        Agent { key, stream, sent }
     }
 
     /// Drains the agents that are still connected, and closes the channel of
     /// events.
     pub async fn stop(self) {
         self.stop.cancel();
-        within(self.task).await.unwrap();
+        within(self.running.join_all()).await;
     }
 }
 
@@ -110,17 +124,23 @@ pub struct Agent {
     key: AgentKey,
     stream: TcpStream,
     /// The counter of the last message.
-    sent: u16,
+    sent: u32,
 }
 
 impl Agent {
     pub async fn send(&mut self, payload: impl AsRef<[u8]>) {
+        self.try_send(payload).await.unwrap();
+    }
+
+    /// Fails if the server has closed the connection.
+    pub async fn try_send(&mut self, payload: impl AsRef<[u8]>) -> io::Result<()> {
         self.sent += 1;
-        let counter = (0, self.sent);
+        // The second part goes up to 9999.
+        let counter = (self.sent / 10_000, (self.sent % 10_000) as u16);
         let body = encode(payload.as_ref(), &self.key.derived(), counter, 1).unwrap();
         let msg = [format!("!{}!", self.key.id).as_bytes(), &body].concat();
         let frame = [&(msg.len() as u32).to_le_bytes(), &msg[..]].concat();
-        self.stream.write_all(&frame).await.unwrap();
+        self.stream.write_all(&frame).await
     }
 
     /// Disconnects. When this returns, the server has queued all that was sent.
@@ -219,6 +239,17 @@ pub fn capture_logs() {
             .with_ansi(false)
             .init();
     });
+}
+
+/// Also captures the debug messages of this thread, until the returned value is
+/// dropped.
+pub fn capture_debug_logs() -> DefaultGuard {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(|| LogWriter)
+        .with_ansi(false)
+        .with_max_level(Level::DEBUG)
+        .finish();
+    tracing::subscriber::set_default(subscriber)
 }
 
 struct LogWriter;

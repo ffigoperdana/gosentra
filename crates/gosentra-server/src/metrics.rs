@@ -1,6 +1,7 @@
 //! What Prometheus reads at `/metrics`.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use axum::Router;
 use axum::extract::State;
@@ -11,27 +12,14 @@ use gosentra_ingest::RemotedHandle;
 use metrics::{counter, describe_counter, describe_gauge, gauge};
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder, PrometheusHandle};
 
+use crate::pipeline;
+
 /// The Prometheus text format.
 const CONTENT: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 const QUEUE_BYTES: &str = "gosentra_queue_bytes";
 const RESIDENT_BYTES: &str = "process_resident_memory_bytes";
 const CGROUP_PEAK_BYTES: &str = "gosentra_cgroup_memory_peak_bytes";
-
-/// Every reason for which an event can be lost.
-const DROP_REASONS: [&str; 9] = [
-    // Counted by the pipeline and the batcher.
-    "rejected",
-    "shutdown",
-    // Counted by the agent sessions.
-    "drain_limit",
-    "failed",
-    "malformed",
-    "receiver_gone",
-    "revoked",
-    "unacknowledged",
-    "undecodable",
-];
 
 /// Collects the metrics of the whole process from now on.
 pub fn install() -> Result<PrometheusHandle, BuildError> {
@@ -91,15 +79,24 @@ fn describe() {
         (RESIDENT_BYTES, "Memory that the process has in use"),
         (
             CGROUP_PEAK_BYTES,
-            "Most memory that the container has used, with the page cache",
+            "Most memory that the cgroup of the process (its service or container) has used, \
+             with the page cache",
         ),
     ] {
         describe_gauge!(name, meaning);
     }
     // Without a loss there would be no series, as if nobody counted.
-    for reason in DROP_REASONS {
+    for reason in drop_reasons() {
         counter!("gosentra_events_dropped_total", "reason" => reason).increment(0);
     }
+}
+
+/// Every reason for which an event can be lost. Some are there more than once.
+fn drop_reasons() -> impl Iterator<Item = &'static str> {
+    gosentra_ingest::DROP_REASONS
+        .into_iter()
+        .chain([pipeline::DROP_REASON])
+        .chain(gosentra_store::DROP_REASONS)
 }
 
 pub fn router(handle: PrometheusHandle, remoted: RemotedHandle) -> Router {
@@ -112,17 +109,31 @@ async fn render(
     State((handle, remoted)): State<(PrometheusHandle, RemotedHandle)>,
 ) -> impl IntoResponse {
     gauge!(QUEUE_BYTES).set(remoted.queue_bytes() as f64);
-    // Neither file is on a disk, so reading them does not block.
+    // None of these files is on a disk, so reading them does not block.
     let status = fs::read_to_string("/proc/self/status");
     if let Some(bytes) = status.ok().as_deref().and_then(resident_bytes) {
         gauge!(RESIDENT_BYTES).set(bytes as f64);
     }
-    // Only there in a container.
-    let peak = fs::read_to_string("/sys/fs/cgroup/memory.peak");
-    if let Some(bytes) = peak.ok().and_then(|peak| peak.trim().parse::<u64>().ok()) {
+    let cgroups = fs::read_to_string("/proc/self/cgroup");
+    let peak_file = cgroups.ok().as_deref().and_then(peak_file);
+    // Not there in the root of all cgroups.
+    let peak = peak_file.and_then(|file| fs::read_to_string(file).ok());
+    if let Some(bytes) = peak.and_then(|peak| peak.trim().parse::<u64>().ok()) {
         gauge!(CGROUP_PEAK_BYTES).set(bytes as f64);
     }
     ([(CONTENT_TYPE, CONTENT)], handle.render())
+}
+
+/// The file with the most memory that the cgroup of the process has used, by
+/// the text of `/proc/self/cgroup`.
+fn peak_file(cgroups: &str) -> Option<PathBuf> {
+    let path = cgroups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    // A cgroup outside of the visible ones.
+    if path.split('/').any(|part| part == "..") {
+        return None;
+    }
+    let cgroup = Path::new("/sys/fs/cgroup").join(path);
+    Some(cgroup.join("memory.peak"))
 }
 
 /// The resident memory in the text of `/proc/self/status`.
@@ -135,8 +146,6 @@ fn resident_bytes(status: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use tower::ServiceExt;
@@ -164,9 +173,30 @@ mod tests {
         // The unit is bytes.
         assert!(resident > 1_000_000.0, "{resident}");
         let peak = value_of(&text, "gosentra_cgroup_memory_peak_bytes");
-        let has_file = Path::new("/sys/fs/cgroup/memory.peak").exists();
+        let cgroups = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let has_file = peak_file(&cgroups).is_some_and(|file| file.exists());
         assert_eq!(peak.is_some(), has_file);
         assert!(peak.is_none_or(|peak| peak > 1_000_000.0), "{peak:?}");
+    }
+
+    #[test]
+    fn memory_peak_is_that_of_the_own_cgroup() {
+        let file = |cgroups| peak_file(cgroups);
+        // In a container.
+        let root = Path::new("/sys/fs/cgroup/memory.peak");
+        assert_eq!(file("0::/\n").as_deref(), Some(root));
+        // Under systemd, where the root would include all other services.
+        let service = "/sys/fs/cgroup/system.slice/gosentra.service/memory.peak";
+        let service = Some(Path::new(service));
+        let cgroup = "0::/system.slice/gosentra.service\n";
+        assert_eq!(file(cgroup).as_deref(), service);
+        // Next to controllers of the first version.
+        let hybrid = format!("4:memory:/user.slice\n1:name=systemd:/a\n{cgroup}");
+        assert_eq!(file(&hybrid).as_deref(), service);
+        // The last one is outside of what the process can see.
+        for unknown in ["", "4:memory:/user.slice\n", "0::\n", "0::/../other\n"] {
+            assert_eq!(file(unknown), None, "{unknown:?}");
+        }
     }
 
     #[test]
@@ -197,7 +227,8 @@ mod tests {
     fn no_loss_is_shown_as_zero() {
         let metrics = Metrics::new();
         metrics::with_local_recorder(&metrics.0, describe);
-        for reason in DROP_REASONS {
+        // One from each crate that counts.
+        for reason in ["malformed", "rejected", "shutdown"] {
             let series = format!("gosentra_events_dropped_total{{reason=\"{reason}\"}}");
             assert_eq!(metrics.get(&series), Some(0.0), "{reason}");
         }

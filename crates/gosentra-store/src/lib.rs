@@ -13,7 +13,9 @@ pub use db::Store;
 pub use error::StoreError;
 pub use seal::KeySeal;
 pub use tokens::NewToken;
-pub use vlogs::{BatchLimits, BatchTotals, InsertError, Row, VlogsClient, VlogsError, run_batcher};
+pub use vlogs::{
+    BatchLimits, BatchTotals, DROP_REASONS, InsertError, Row, VlogsClient, VlogsError, run_batcher,
+};
 
 #[cfg(test)]
 mod testutil {
