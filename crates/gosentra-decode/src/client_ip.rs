@@ -3,6 +3,7 @@
 //! Operators block addresses by this result. A header therefore only counts if
 //! a trusted proxy vouches for it.
 
+use std::iter;
 use std::net::IpAddr;
 
 use ipnet::{IpNet, Ipv4Net};
@@ -61,6 +62,10 @@ impl TrustedProxies {
     }
 
     /// There is no address if the line does not say who connected.
+    ///
+    /// Only one Cloudflare hop is skipped. Cloudflare appends exactly what
+    /// connected to it, so that is the client even if it is Cloudflare's own,
+    /// such as a Worker, which may have made up all that precedes it.
     pub fn client_ip(&self, event: &Event) -> Option<ClientIp> {
         let peer = event.peer_ip?.to_canonical();
         // Anyone else can send whatever headers it likes.
@@ -84,18 +89,30 @@ impl TrustedProxies {
             return Some(ip.to_canonical());
         }
         // Each proxy appends the address it saw, so only the right end can be
-        // believed, up to the first address that is not a proxy.
-        event
+        // believed.
+        let forwarded_for = event
             .forwarded_for
             .as_deref()?
             .rsplit(',')
             .map_while(|part| part.trim().parse::<IpAddr>().ok())
-            .map(|ip| ip.to_canonical())
-            .find(|&ip| !self.is_trusted(ip))
+            .map(|ip| ip.to_canonical());
+        let mut passed_cloudflare = false;
+        iter::once(peer).chain(forwarded_for).find(|&ip| {
+            if self.is_own(ip) {
+                return false;
+            }
+            let skip = !passed_cloudflare && self.is_cloudflare(ip);
+            passed_cloudflare |= skip;
+            !skip
+        })
     }
 
     fn is_trusted(&self, ip: IpAddr) -> bool {
-        self.is_cloudflare(ip) || self.own.iter().any(|range| range.contains(&ip))
+        self.is_cloudflare(ip) || self.is_own(ip)
+    }
+
+    fn is_own(&self, ip: IpAddr) -> bool {
+        self.own.iter().any(|range| range.contains(&ip))
     }
 
     fn is_cloudflare(&self, ip: IpAddr) -> bool {
@@ -204,6 +221,49 @@ mod tests {
         }
     }
 
+    /// A second address of Cloudflare, the one that Workers connect from.
+    const CF2: &str = "2a06:98c0:3600::103";
+
+    #[test]
+    fn only_one_cloudflare_hop_is_skipped() {
+        for client_address in [CF2, CF] {
+            // Behind an own proxy, the edge is the end of the chain.
+            let chain = format!("198.51.100.9, {client_address}, {CF}");
+            let behind_own = event("192.0.2.10", Some(&chain), None);
+            assert_eq!(
+                trusted().client_ip(&behind_own),
+                client(client_address, true)
+            );
+            // Own proxies do not count, wherever they stand.
+            let chain = format!("198.51.100.9, {client_address}, 192.0.2.10, {CF}, 192.0.2.10");
+            let behind_more = event("192.0.2.10", Some(&chain), None);
+            assert_eq!(
+                trusted().client_ip(&behind_more),
+                client(client_address, true)
+            );
+        }
+        // The edge connects itself.
+        let chain = format!("198.51.100.9, {CF2}");
+        let from_edge = event(CF, Some(&chain), None);
+        assert_eq!(trusted().client_ip(&from_edge), client(CF2, true));
+    }
+
+    #[test]
+    fn the_address_that_cloudflare_appended_is_the_client() {
+        let chain = format!("198.51.100.9, 203.0.113.7, {CF}");
+        let with_forged = event("192.0.2.10", Some(&chain), None);
+        assert_eq!(
+            trusted().client_ip(&with_forged),
+            client("203.0.113.7", false)
+        );
+        let chain = format!("198.51.100.9, {CF}");
+        let ordinary = event("192.0.2.10", Some(&chain), None);
+        assert_eq!(
+            trusted().client_ip(&ordinary),
+            client("198.51.100.9", false)
+        );
+    }
+
     #[test]
     fn mapped_ipv4_is_normalised() {
         let mapped_cf = format!("::ffff:{CF}");
@@ -261,7 +321,39 @@ mod tests {
         prop::collection::vec(part, 0..5).prop_map(|parts| parts.join(", "))
     }
 
+    /// Any address of Cloudflare's, or any other one.
+    fn connecting() -> impl Strategy<Value = IpAddr> {
+        prop_oneof![
+            any::<IpAddr>(),
+            Just(CF.parse().unwrap()),
+            Just(CF2.parse().unwrap()),
+        ]
+    }
+
     proptest! {
+        #[test]
+        fn a_client_behind_cloudflare_cannot_choose_its_address(
+            forged in forged(),
+            appended in connecting(),
+            edge in prop_oneof![Just(CF), Just(CF2)],
+            edge_is_peer: bool,
+        ) {
+            let proxies = trusted();
+            let expected = appended.to_canonical();
+            prop_assume!(expected != IpAddr::from([192, 0, 2, 10]));
+            // The edge is the peer, or an own proxy appended its address.
+            let (peer, chain) = if edge_is_peer {
+                (edge, format!("{forged}, {appended}"))
+            } else {
+                ("192.0.2.10", format!("{forged}, {appended}, {edge}"))
+            };
+            let event = event(peer, http::trailing_addresses(&chain).as_deref(), None);
+            prop_assert_eq!(
+                proxies.client_ip(&event),
+                Some(ClientIp { ip: expected, is_proxy: proxies.is_trusted(expected) })
+            );
+        }
+
         #[test]
         fn a_client_cannot_choose_its_address(
             forged in forged(),
