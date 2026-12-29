@@ -2,6 +2,8 @@
 
 pub mod enroll;
 pub mod error;
+pub mod frame;
 pub mod keys;
+pub mod secure;
 
 pub use error::ProtoError;
