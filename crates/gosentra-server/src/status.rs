@@ -99,8 +99,7 @@ fn live_agents(
         .into_iter()
         .filter(|session| now - session.last_seen_at < idle_timeout);
     live.map(|session| {
-        let keepalive = session.keepalive;
-        let (version, uname, agent_ip, merged_sum) = match keepalive {
+        let (version, uname, agent_ip, merged_sum) = match session.keepalive {
             Some(info) => (
                 info.agent_version,
                 Some(info.uname),
@@ -140,6 +139,7 @@ pub async fn save_counters(agents: &AgentDirectory) {
         error!(error = ?err, "saving the message counters failed");
     }
 }
+
 #[cfg(test)]
 mod tests {
     use std::fs;
