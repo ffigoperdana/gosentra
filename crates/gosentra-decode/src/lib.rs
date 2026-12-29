@@ -62,6 +62,21 @@ impl Decoder {
         }
     }
 
+    /// The name that selects this decoder in the configuration.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::NginxAccess => "nginx-access",
+            Self::NginxError => "nginx-error",
+            Self::BunkerwebAccess => "bunkerweb-access",
+            Self::BunkerwebError => "bunkerweb-error",
+            Self::Laravel => "laravel",
+            Self::Auth => "auth",
+            Self::Syslog => "syslog",
+            Self::Json => "json",
+            Self::Raw => "raw",
+        }
+    }
+
     /// `Event::source` and `Event::kind`.
     fn labels(self) -> (&'static str, &'static str) {
         match self {
@@ -185,6 +200,7 @@ mod tests {
     fn names_select_decoders() {
         for (name, decoder, _, _) in ALL {
             assert_eq!(name.parse(), Ok(decoder));
+            assert_eq!(decoder.name(), name);
         }
         for name in ["", "nginx", "Raw", " raw"] {
             assert_eq!(

@@ -226,6 +226,8 @@ impl Default for BatchLimits {
 pub struct BatchTotals {
     pub stored: u64,
     pub dropped: u64,
+    /// The part of `dropped` that was still to be sent at `give_up`.
+    pub unsent: u64,
 }
 
 struct Batch<G> {
@@ -318,10 +320,11 @@ impl Link {
 /// second copy.
 ///
 /// Closing the channel flushes every row and then returns. `give_up` returns at
-/// once and counts the rows that are not stored as dropped. It closes the
-/// channel: a send that fails from then on hands the row back, and the sender
-/// has to count it. A sender that still holds a `reserve` permit delays the
-/// return until it sends or drops the permit; plain `send` does not.
+/// once and counts the rows that are not stored as dropped. Logging that is left
+/// to the caller, who may have dropped more. It closes the channel: a send that
+/// fails from then on hands the row back, and the sender has to count it. A
+/// sender that still holds a `reserve` permit delays the return until it sends
+/// or drops the permit; plain `send` does not.
 pub async fn run_batcher<G: Send + 'static>(
     mut rows: mpsc::Receiver<Row<G>>,
     client: VlogsClient,
@@ -373,10 +376,8 @@ pub async fn run_batcher<G: Send + 'static>(
                     dropped.increment(1);
                     count += 1;
                 }
-                if count > 0 {
-                    warn!(rows = count, "shutting down, unstored rows are dropped");
-                }
                 totals.dropped += count;
+                totals.unsent = count;
                 return totals;
             }
         }

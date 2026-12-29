@@ -11,18 +11,26 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+gosentra-decode = { path = "../gosentra-decode" }
 gosentra-ingest = { path = "../gosentra-ingest" }
 gosentra-proto = { path = "../gosentra-proto" }
 gosentra-store = { path = "../gosentra-store" }
+ipnet = "2.12.3"
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-time = { version = "0.3.55", features = ["formatting"] }
+time = { version = "0.3.55", features = ["formatting", "macros"] }
 tokio = { version = "1.55.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7.20"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 
 [dev-dependencies]
+flate2 = "1.2.0"
+proptest = "1.12.0"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["parsing"] }
+tokio = { version = "1.55.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }

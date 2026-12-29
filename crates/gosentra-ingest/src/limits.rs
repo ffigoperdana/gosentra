@@ -80,7 +80,7 @@ impl Drop for Slot {
 
 /// Lets a caller log at most `burst` times in each period of `per`.
 #[derive(Debug)]
-pub(crate) struct LogLimiter {
+pub struct LogLimiter {
     burst: u32,
     per: Duration,
     window: Mutex<Window>,
@@ -102,7 +102,7 @@ impl Default for LogLimiter {
 }
 
 impl LogLimiter {
-    pub(crate) fn new(burst: u32, per: Duration) -> LogLimiter {
+    pub fn new(burst: u32, per: Duration) -> LogLimiter {
         LogLimiter {
             burst,
             per,
@@ -112,7 +112,7 @@ impl LogLimiter {
 
     /// Returns how many calls have been refused since the last permit if the
     /// caller may log, and `None` if it must stay silent.
-    pub(crate) fn allow(&self) -> Option<u64> {
+    pub fn allow(&self) -> Option<u64> {
         let now = Instant::now();
         let mut window = lock(&self.window);
         if window.start.is_none_or(|start| now - start >= self.per) {

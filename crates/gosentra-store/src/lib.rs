@@ -8,7 +8,7 @@ mod seal;
 mod tokens;
 mod vlogs;
 
-pub use agents::{AgentInfo, StoredAgent};
+pub use agents::{AgentRow, LiveAgent, StoredAgent};
 pub use db::Store;
 pub use error::StoreError;
 pub use seal::KeySeal;

@@ -798,7 +798,12 @@ async fn rejected_batch_is_counted_and_skipped() {
     assert_eq!(fake.request().await.body, lines(0..3));
     assert_eq!(fake.request().await.body, lines(3..6));
     let totals = batcher.close().await;
-    assert_eq!((totals.stored, totals.dropped), (3, 3));
+    let expected = BatchTotals {
+        stored: 3,
+        dropped: 3,
+        unsent: 0,
+    };
+    assert_eq!(totals, expected);
     assert_eq!(Arc::strong_count(&guard), 1);
     fake.expect_quiet().await;
 
@@ -879,13 +884,15 @@ async fn give_up_reports_unsent_rows() {
     fake.request().await;
     fake.expect_quiet().await;
     let totals = batcher.give_up().await;
-    assert_eq!((totals.stored, totals.dropped), (2, 5));
+    let expected = BatchTotals {
+        stored: 2,
+        dropped: 5,
+        unsent: 5,
+    };
+    assert_eq!(totals, expected);
     let values = metrics.read();
     assert_eq!(values["gosentra_events_dropped_total{shutdown}"], 5);
     assert_eq!(values["gosentra_events_stored_total{nginx}"], 2);
-    let warned = logged("unstored rows are dropped");
-    assert_eq!(warned.len(), 1, "{warned:?}");
-    assert!(warned[0].contains("rows=5"), "{warned:?}");
 }
 
 #[tokio::test]

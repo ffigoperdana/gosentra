@@ -73,7 +73,24 @@ pub(crate) struct AgentShare(OnceLock<Arc<Semaphore>>);
 pub(crate) struct EventQueue {
     events: mpsc::UnboundedSender<IngestEvent>,
     total: Arc<Semaphore>,
+    /// What `total` started with.
+    size: usize,
     share: usize,
+}
+
+/// Tells how full the queue is, without keeping it open.
+#[derive(Clone)]
+pub(crate) struct QueueUsage {
+    total: Arc<Semaphore>,
+    size: usize,
+}
+
+impl QueueUsage {
+    /// The room that is taken, also by events that have left the channel but
+    /// are not dealt with yet.
+    pub(crate) fn bytes(&self) -> usize {
+        self.size - self.total.available_permits()
+    }
 }
 
 impl EventQueue {
@@ -83,10 +100,18 @@ impl EventQueue {
         let queue = EventQueue {
             events,
             total: Arc::new(Semaphore::new(total)),
+            size: total,
             // Otherwise an event could wait for more room than there is.
             share: limits.bytes_per_agent.min(total),
         };
         (queue, receiver)
+    }
+
+    pub(crate) fn usage(&self) -> QueueUsage {
+        QueueUsage {
+            total: self.total.clone(),
+            size: self.size,
+        }
     }
 
     /// Waits for room for an event with `len` bytes of text. One that is larger
@@ -158,6 +183,22 @@ mod tests {
         assert!(try_room(&queue, &agent, 0).await.is_none());
         drop(first);
         assert!(try_room(&queue, &agent, 512).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn usage_shows_the_room_that_is_taken() {
+        let queue = queue(8 << 10, 1 << 10);
+        let usage = queue.usage();
+        assert_eq!(usage.bytes(), 0);
+        let (first, second) = (AgentShare::default(), AgentShare::default());
+        let small = try_room(&queue, &first, 100).await.unwrap();
+        // Takes no more than its agent can.
+        let large = try_room(&queue, &second, 5000).await.unwrap();
+        assert_eq!(usage.bytes(), 612 + 1024);
+        drop(small);
+        assert_eq!(usage.bytes(), 1024);
+        drop(large);
+        assert_eq!(usage.bytes(), 0);
     }
 
     #[tokio::test]

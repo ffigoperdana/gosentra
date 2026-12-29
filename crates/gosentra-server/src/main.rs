@@ -1,9 +1,18 @@
-//! The `gosentra` manager: enrollment, agent messages, the spike API and the
-//! operator commands.
+//! The `gosentra` manager: enrollment, agent messages and their way to
+//! VictoriaLogs, the spike API and the operator commands.
 
 mod cli;
+#[cfg(test)]
+#[path = "../tests/fake_vlogs/mod.rs"]
+mod fake_vlogs;
+mod metrics;
+mod pipeline;
+mod row;
 mod serve;
 mod spike;
+mod status;
+#[cfg(test)]
+mod testutil;
 
 use std::error::Error;
 use std::io;
@@ -28,7 +37,13 @@ fn main() -> ExitCode {
         .enable_all()
         .build();
     let result = match runtime {
-        Ok(runtime) => runtime.block_on(run(command)),
+        Ok(runtime) => {
+            let result = runtime.block_on(run(command));
+            // Dropping it would wait for blocking work that nobody needs any
+            // more, such as looking up a host name.
+            runtime.shutdown_background();
+            result
+        }
         Err(err) => Err(err.into()),
     };
     match result {
@@ -58,7 +73,7 @@ fn init_logging() {
 
 async fn run(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
-        Command::Serve(args) => serve::serve(args).await,
+        Command::Serve(args) => serve::serve(*args).await,
         Command::Token(TokenCommand::Create(args)) => cli::create_token(args).await,
         Command::Agent(AgentCommand::List(data)) => cli::list_agents(data).await,
         Command::Agent(AgentCommand::ResetCounter(args)) => cli::reset_counter(args).await,

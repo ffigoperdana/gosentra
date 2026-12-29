@@ -1,9 +1,12 @@
 //! Enrolled agents.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use gosentra_proto::enroll::EnrollError;
 use gosentra_proto::keys::{AgentKey, generate_raw_key, validate_agent_name};
+use sqlx::Row as _;
 use time::OffsetDateTime;
 
 use crate::db::{from_unix_millis, unix_millis};
@@ -18,12 +21,33 @@ pub struct StoredAgent {
     pub rx_seq: u64,
 }
 
-/// What an operator sees of an agent.
-#[derive(Debug, PartialEq, Eq)]
-pub struct AgentInfo {
+/// A connected agent. What it has not reported yet on this connection is
+/// `None`.
+#[derive(Debug, Clone)]
+pub struct LiveAgent {
+    pub id: Arc<str>,
+    pub connected_at: OffsetDateTime,
+    pub last_seen_at: OffsetDateTime,
+    pub peer_ip: IpAddr,
+    pub version: Option<String>,
+    pub uname: Option<String>,
+    pub agent_ip: Option<String>,
+    pub merged_sum: Option<String>,
+}
+
+/// What an operator sees of an agent. All after `last_seen_at` is as it was
+/// last known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRow {
     pub id: String,
     pub name: String,
-    pub enrolled_at: OffsetDateTime,
+    /// `never_connected`, `active` or `disconnected`.
+    pub status: String,
+    pub last_seen_at: Option<OffsetDateTime>,
+    pub version: Option<String>,
+    pub uname: Option<String>,
+    pub agent_ip: Option<String>,
+    pub peer_ip: Option<String>,
 }
 
 impl Store {
@@ -131,24 +155,85 @@ impl Store {
     }
 
     /// Lists all agents without their keys, ordered by id.
-    pub async fn list_agents(&self) -> Result<Vec<AgentInfo>, StoreError> {
-        let rows: Vec<(i64, String, i64)> =
-            sqlx::query_as("SELECT id, name, enrolled_at FROM agents ORDER BY id")
-                .fetch_all(&self.reader)
-                .await?;
+    pub async fn list_agents(&self) -> Result<Vec<AgentRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, name, status, last_seen_at, version, uname, agent_ip, peer_ip \
+             FROM agents ORDER BY id",
+        )
+        .fetch_all(&self.reader)
+        .await?;
         rows.into_iter()
-            .map(|(id, name, enrolled_at)| {
-                let id = agent_id(id);
-                let enrolled_at = from_unix_millis(enrolled_at).ok_or_else(|| {
-                    StoreError::Corrupt(format!("agent {id} {name:?}: invalid enrollment time"))
-                })?;
-                Ok(AgentInfo {
+            .map(|row| {
+                let id = agent_id(row.try_get("id")?);
+                let name: String = row.try_get("name")?;
+                let last_seen_at: Option<i64> = row.try_get("last_seen_at")?;
+                let last_seen_at = last_seen_at
+                    .map(|millis| {
+                        from_unix_millis(millis).ok_or_else(|| {
+                            StoreError::Corrupt(format!("agent {id} {name:?}: invalid time"))
+                        })
+                    })
+                    .transpose()?;
+                Ok(AgentRow {
                     id,
                     name,
-                    enrolled_at,
+                    status: row.try_get("status")?,
+                    last_seen_at,
+                    version: row.try_get("version")?,
+                    uname: row.try_get("uname")?,
+                    agent_ip: row.try_get("agent_ip")?,
+                    peer_ip: row.try_get("peer_ip")?,
                 })
             })
             .collect()
+    }
+
+    /// Saves which agents are connected: `live` become `active`, and all others
+    /// that were active become `disconnected`, as of `now`. Agents that no
+    /// longer exist are skipped.
+    pub async fn record_status(
+        &self,
+        live: &[LiveAgent],
+        now: OffsetDateTime,
+    ) -> Result<(), StoreError> {
+        let live = live
+            .iter()
+            .map(|agent| Ok((row_id(&agent.id)?, agent)))
+            .collect::<Result<HashMap<_, _>, StoreError>>()?;
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        let active: Vec<i64> = sqlx::query_scalar("SELECT id FROM agents WHERE status = 'active'")
+            .fetch_all(&mut *tx)
+            .await?;
+        for id in active.iter().filter(|id| !live.contains_key(id)) {
+            sqlx::query(
+                "UPDATE agents SET status = 'disconnected', disconnected_at = ? WHERE id = ?",
+            )
+            .bind(unix_millis(now))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for (id, agent) in &live {
+            sqlx::query(
+                "UPDATE agents SET status = 'active', disconnected_at = NULL, connected_at = ?1, \
+                 last_seen_at = MAX(COALESCE(last_seen_at, ?2), ?2), peer_ip = ?3, \
+                 version = COALESCE(?4, version), uname = COALESCE(?5, uname), \
+                 agent_ip = COALESCE(?6, agent_ip), merged_sum = COALESCE(?7, merged_sum) \
+                 WHERE id = ?8",
+            )
+            .bind(unix_millis(agent.connected_at))
+            .bind(unix_millis(agent.last_seen_at))
+            .bind(agent.peer_ip.to_canonical().to_string())
+            .bind(&agent.version)
+            .bind(&agent.uname)
+            .bind(&agent.agent_ip)
+            .bind(&agent.merged_sum)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Reserves a global counter for messages to the agent: higher than any
@@ -254,7 +339,7 @@ mod tests {
     use time::OffsetDateTime;
 
     use crate::testutil::{NOW, seal, store, token};
-    use crate::{AgentInfo, Store, StoreError};
+    use crate::{AgentRow, LiveAgent, Store, StoreError};
 
     #[tokio::test]
     async fn token_enrolls_exactly_once() {
@@ -464,6 +549,19 @@ mod tests {
         ));
     }
 
+    fn never_connected(id: &str, name: &str) -> AgentRow {
+        AgentRow {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            status: "never_connected".to_owned(),
+            last_seen_at: None,
+            version: None,
+            uname: None,
+            agent_ip: None,
+            peer_ip: None,
+        }
+    }
+
     #[tokio::test]
     async fn agents_are_listed_without_the_master_key() {
         let (_dir, _path, store) = store().await;
@@ -471,15 +569,149 @@ mod tests {
             let text = token(&store, None).await;
             store.enroll(&seal(), Some(&text), name, NOW).await.unwrap();
         }
-        let info = |id: &str, name: &str| AgentInfo {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            enrolled_at: NOW,
+        assert_eq!(
+            store.list_agents().await.unwrap(),
+            [
+                never_connected("001", "web02"),
+                never_connected("002", "web01")
+            ]
+        );
+    }
+
+    /// An agent that has just connected and not sent a keepalive yet.
+    fn connected(id: &str, at: OffsetDateTime) -> LiveAgent {
+        LiveAgent {
+            id: id.into(),
+            connected_at: at,
+            last_seen_at: at,
+            peer_ip: [192, 0, 2, 10].into(),
+            version: None,
+            uname: None,
+            agent_ip: None,
+            merged_sum: None,
+        }
+    }
+
+    /// The columns of agent 1 that `list_agents` does not show.
+    async fn times_and_sum(store: &Store) -> (Option<i64>, Option<i64>, Option<String>) {
+        sqlx::query_as("SELECT connected_at, disconnected_at, merged_sum FROM agents WHERE id = 1")
+            .fetch_one(&store.reader)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn status_follows_live_sessions() {
+        let (_dir, store) = store_with_agents().await;
+        let minute = Duration::from_secs(60);
+        let web02 = never_connected("002", "web02");
+
+        let reported = LiveAgent {
+            last_seen_at: NOW + minute,
+            version: Some("v4.14.12".to_owned()),
+            uname: Some("Linux |web01".to_owned()),
+            agent_ip: Some("192.0.2.20".to_owned()),
+            merged_sum: Some("fd756ba04d9c32c8848d4608bec41251".to_owned()),
+            ..connected("001", NOW)
+        };
+        let sum = reported.merged_sum.clone();
+        store
+            .record_status(&[reported], NOW + minute)
+            .await
+            .unwrap();
+        let active = |last_seen_at| AgentRow {
+            status: "active".to_owned(),
+            last_seen_at: Some(last_seen_at),
+            version: Some("v4.14.12".to_owned()),
+            uname: Some("Linux |web01".to_owned()),
+            agent_ip: Some("192.0.2.20".to_owned()),
+            peer_ip: Some("192.0.2.10".to_owned()),
+            ..never_connected("001", "web01")
         };
         assert_eq!(
             store.list_agents().await.unwrap(),
-            [info("001", "web02"), info("002", "web01")]
+            [active(NOW + minute), web02.clone()]
         );
+        let millis = |time: OffsetDateTime| Some(time.unix_timestamp() * 1000);
+        assert_eq!(
+            times_and_sum(&store).await,
+            (millis(NOW), None, sum.clone())
+        );
+
+        store.record_status(&[], NOW + 2 * minute).await.unwrap();
+        let disconnected = AgentRow {
+            status: "disconnected".to_owned(),
+            ..active(NOW + minute)
+        };
+        assert_eq!(
+            store.list_agents().await.unwrap(),
+            [disconnected, web02.clone()]
+        );
+        let since = millis(NOW + 2 * minute);
+        assert_eq!(times_and_sum(&store).await.1, since);
+        // Not again: it says since when.
+        store.record_status(&[], NOW + 3 * minute).await.unwrap();
+        assert_eq!(times_and_sum(&store).await.1, since);
+
+        // What it has not reported on this connection is still known.
+        let back = connected("001", NOW + 4 * minute);
+        store
+            .record_status(&[back], NOW + 4 * minute)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.list_agents().await.unwrap(),
+            [active(NOW + 4 * minute), web02]
+        );
+        assert_eq!(
+            times_and_sum(&store).await,
+            (millis(NOW + 4 * minute), None, sum)
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_marks_agents_disconnected() {
+        let (_dir, path, store) = store().await;
+        for name in ["web01", "web02", "web03"] {
+            let text = token(&store, None).await;
+            store.enroll(&seal(), Some(&text), name, NOW).await.unwrap();
+        }
+        let live = [connected("001", NOW), connected("002", NOW)];
+        store.record_status(&live, NOW).await.unwrap();
+        store.close().await;
+
+        let restarted = Store::open(&path).await.unwrap();
+        restarted.record_status(&[], NOW).await.unwrap();
+        let agents = restarted.list_agents().await.unwrap();
+        let statuses: Vec<_> = agents.iter().map(|agent| agent.status.as_str()).collect();
+        assert_eq!(
+            statuses,
+            ["disconnected", "disconnected", "never_connected"]
+        );
+    }
+
+    /// The clock of the server can be set back.
+    #[tokio::test]
+    async fn last_seen_at_never_goes_backwards() {
+        let (_dir, store) = store_with_agents().await;
+        for time in [NOW, NOW - Duration::from_secs(3600)] {
+            let live = [connected("001", time)];
+            store.record_status(&live, time).await.unwrap();
+            let agents = store.list_agents().await.unwrap();
+            assert_eq!(agents[0].last_seen_at, Some(NOW));
+        }
+    }
+
+    /// An agent can be replaced between reading the sessions and saving them.
+    #[tokio::test]
+    async fn status_of_an_agent_that_is_gone_is_skipped() {
+        let (_dir, store) = store_with_agents().await;
+        let live = [connected("009", NOW), connected("002", NOW)];
+        store.record_status(&live, NOW).await.unwrap();
+        let agents = store.list_agents().await.unwrap();
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].status, "never_connected");
+        assert_eq!(agents[1].status, "active");
     }
 
     #[tokio::test]
@@ -611,6 +843,10 @@ mod tests {
             store.save_rx(&[("001".into(), 7)]).await.err(),
             store.request_counter_reset("web02").await.err(),
             store.take_counter_reset("001").await.err(),
+            store
+                .record_status(&[connected("001", NOW)], NOW)
+                .await
+                .err(),
         ];
         for (call, err) in errors.iter().enumerate() {
             let text = err.as_ref().map(ToString::to_string).unwrap_or_default();

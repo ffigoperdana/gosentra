@@ -1,19 +1,24 @@
 //! Runs the real binary, the way an operator does.
 
+mod fake_vlogs;
+
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Lines, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use gosentra_proto::keys::AgentKey;
 use gosentra_proto::secure::encode;
-use gosentra_store::{KeySeal, Store};
+use gosentra_store::{KeySeal, LiveAgent, Store};
 use serde_json::Value;
 use tempfile::TempDir;
 use time::OffsetDateTime;
+
+use crate::fake_vlogs::FakeVlogs;
 
 /// A temporary directory, and a data directory in it that does not exist yet.
 fn data_dir() -> (TempDir, PathBuf) {
@@ -166,33 +171,43 @@ fn data_dir_is_private() {
 }
 
 #[tokio::test]
-async fn agent_list_shows_enrolled_agents() {
+async fn agent_list_shows_status_and_last_contact() {
     let (_dir, data_dir) = data_dir();
     succeed(gosentra(&data_dir, ["token", "create"]));
     let (stdout, _) = succeed(gosentra(&data_dir, ["agent", "list"]));
     assert_eq!(stdout, "");
 
     let store = open_store(&data_dir).await;
-    let seal = seal("a1");
-    let enrolled_at = OffsetDateTime::from_unix_timestamp(1_798_500_000).unwrap();
-    for name in ["web01", "db-01.example.internal"] {
-        let ttl = Duration::from_secs(60);
-        let new = store.create_token(None, ttl, enrolled_at).await.unwrap();
-        let enrolled = store.enroll(&seal, Some(&new.token), name, enrolled_at);
-        enrolled.await.unwrap();
+    for name in ["web01", "db-01.example.internal", "web02"] {
+        enroll(&store, name).await;
+    }
+    let live = |id: &str, last_seen_at| LiveAgent {
+        id: id.into(),
+        connected_at: last_seen_at,
+        last_seen_at,
+        peer_ip: [192, 0, 2, 10].into(),
+        version: None,
+        uname: None,
+        agent_ip: None,
+        merged_sum: None,
+    };
+    let seen_at = OffsetDateTime::from_unix_timestamp(1_798_500_000).unwrap();
+    let later = seen_at + Duration::from_secs(60);
+    for live in [live("001", seen_at), live("002", later)] {
+        store.record_status(&[live], later).await.unwrap();
     }
 
     let (stdout, _) = succeed(gosentra(&data_dir, ["agent", "list"]));
-    let rows: Vec<Vec<_>> = stdout
+    let rows: Vec<String> = stdout
         .lines()
-        .map(|line| line.split_whitespace().collect())
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect();
-    let time = "2026-12-28T23:20:00Z";
     assert_eq!(
         rows,
         [
-            ["001", "web01", "enrolled", time],
-            ["002", "db-01.example.internal", "enrolled", time]
+            "001 web01 disconnected last seen 2026-12-28T23:20:00Z",
+            "002 db-01.example.internal active last seen 2026-12-28T23:21:00Z",
+            "003 web02 never_connected",
         ]
     );
 }
@@ -263,51 +278,159 @@ async fn serve_refuses_another_master_key() {
     assert!(!stderr.contains(&other_key));
 }
 
-#[tokio::test]
-async fn serve_drains_the_agents_and_saves_their_counters_when_it_stops() {
+#[test]
+fn serve_names_the_option_that_is_wrong() {
     let (dir, data_dir) = data_dir();
-    succeed(gosentra(&data_dir, ["token", "create"]));
-    let store = open_store(&data_dir).await;
-    store.check_seal(&seal("a1")).await.unwrap();
-    let key = enroll(&store, "web01").await;
-
     let key_file = dir.path().join("master.key");
     fs::write(&key_file, "a1".repeat(32)).unwrap();
-    let mut command = serve(&data_dir, &key_file);
-    let mut server = Running(command.stderr(Stdio::piped()).spawn().unwrap());
-    let mut log = BufReader::new(server.0.stderr.take().unwrap()).lines();
-    let started = log.find(|line| line.as_ref().unwrap().contains("gosentra started"));
-    let started: Value = serde_json::from_str(&started.unwrap().unwrap()).unwrap();
-    let connect = |service: &str| {
-        let addr = started["fields"][service].as_str().unwrap();
-        let stream = TcpStream::connect(addr).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        stream
-    };
+    for (option, value, code) in [
+        ("victoria-logs-url", "https://127.0.0.1:9428", 1),
+        ("trusted-proxies", "192.0.2.300", 2),
+        ("decoder-map", "/srv/a.log=nginx", 2),
+        ("decoder-map", "/srv/[a=raw", 1),
+        ("geoip-city-file", "/nowhere/city.mmdb", 1),
+        ("geoip-asn-file", "/nowhere/asn.mmdb", 1),
+    ] {
+        let variable = format!("GOSENTRA_{}", option.to_uppercase().replace('-', "_"));
+        let option = format!("--{option}");
+        for command in [
+            serve(&data_dir, &key_file).args([&option, value]),
+            serve(&data_dir, &key_file).env(variable, value),
+        ] {
+            let stderr = fail(command.output().unwrap(), code);
+            assert!(stderr.contains(&option), "{option}: {stderr}");
+        }
+    }
+    assert!(!data_dir.exists());
+}
 
-    let mut agent = connect("remoted");
-    let send = |agent: &mut TcpStream, payload: &[u8], local| {
-        let body = encode(payload, &key.derived(), (3, local), 1).unwrap();
+/// A running `gosentra serve` and its enrolled agent `web01`.
+struct Server {
+    process: Running,
+    /// What it logs from now on.
+    log: Lines<BufReader<ChildStderr>>,
+    /// The fields of its first log line, with the addresses.
+    started: Value,
+    store: Store,
+    key: AgentKey,
+    _dir: TempDir,
+}
+
+impl Server {
+    async fn start(vlogs: &FakeVlogs) -> Server {
+        let (dir, data_dir) = data_dir();
+        succeed(gosentra(&data_dir, ["token", "create"]));
+        let store = open_store(&data_dir).await;
+        store.check_seal(&seal("a1")).await.unwrap();
+        let key = enroll(&store, "web01").await;
+
+        let key_file = dir.path().join("master.key");
+        fs::write(&key_file, "a1".repeat(32)).unwrap();
+        let mut command = serve(&data_dir, &key_file);
+        let command = command.args(["--victoria-logs-url", &vlogs.url]);
+        let mut process = Running(command.stderr(Stdio::piped()).spawn().unwrap());
+        let mut log = BufReader::new(process.0.stderr.take().unwrap()).lines();
+        let started = log.find(|line| line.as_ref().unwrap().contains("gosentra started"));
+        let started: Value = serde_json::from_str(&started.unwrap().unwrap()).unwrap();
+        Server {
+            process,
+            log,
+            started: started["fields"].clone(),
+            store,
+            key,
+            _dir: dir,
+        }
+    }
+
+    fn connect(&self, service: &str) -> TcpStream {
+        let addr = self.started[service].as_str().unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        let limit = Some(Duration::from_secs(5));
+        stream.set_read_timeout(limit).unwrap();
+        stream
+    }
+
+    fn send(&self, agent: &mut TcpStream, payload: &[u8], counter: u16) {
+        let body = encode(payload, &self.key.derived(), (3, counter), 1).unwrap();
         let msg = [&b"!001!"[..], &body].concat();
         agent.write_all(&(msg.len() as u32).to_le_bytes()).unwrap();
         agent.write_all(&msg).unwrap();
-    };
-    send(&mut agent, b"#!-agent startup {}", 42);
-    agent.read_exact(&mut [0; 4]).expect("no ack");
-    // Delays the end of the server until it gives up on the API.
-    let mut api_client = connect("spike_api");
-    api_client.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+    }
 
-    let kill = format!("kill {}", server.0.id());
-    let killed = Command::new("sh").args(["-c", &kill]).status().unwrap();
-    assert!(killed.success());
+    /// Whether `/metrics` has this line.
+    fn has_metric(&self, line: &str) -> bool {
+        let mut stream = self.connect("spike_api");
+        let request = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        stream.write_all(request).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer.lines().any(|found| found == line)
+    }
+
+    fn terminate(&self) {
+        let kill = format!("kill {}", self.process.0.id());
+        let killed = Command::new("sh").args(["-c", &kill]).status().unwrap();
+        assert!(killed.success());
+    }
+
+    /// Waits for a successful end and returns the errors in the log.
+    fn errors_until_end(&mut self, limit: Duration) -> Vec<Value> {
+        assert!(self.process.wait_at_most(limit).success());
+        let log = self.log.by_ref();
+        log.map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+            .filter(|line| line["level"] == "ERROR")
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn serve_stores_what_the_agents_still_bring_when_it_stops() {
+    let vlogs = FakeVlogs::start(Some(StatusCode::OK)).await;
+    let mut server = Server::start(&vlogs).await;
+    let mut agent = server.connect("remoted");
+    server.send(&mut agent, b"#!-agent startup {}", 42);
+    agent.read_exact(&mut [0; 4]).expect("no ack");
+    // Must not hold up the shutdown.
+    let mut unfinished = server.connect("spike_api");
+    unfinished.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+
+    server.terminate();
     // An agent goes on until it notices that the server has closed.
     agent.read_to_end(&mut Vec::new()).unwrap();
-    send(&mut agent, b"1:/a:the end", 43);
+    server.send(&mut agent, b"1:/a:the end", 43);
     drop(agent);
-    assert!(server.wait_at_most(Duration::from_secs(10)).success());
-    let agents = store.load_agents(&seal("a1")).await.unwrap();
+    let errors = server.errors_until_end(Duration::from_secs(4));
+    assert_eq!(errors, [Value::Null; 0]);
+
+    let rows = vlogs.rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["_msg"], "the end");
+    let agents = server.store.load_agents(&seal("a1")).await.unwrap();
     assert_eq!(agents[0].rx_seq, 30_043);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn serve_counts_what_it_cannot_store_when_it_stops() {
+    // Takes requests but never answers.
+    let vlogs = FakeVlogs::start(None).await;
+    let mut server = Server::start(&vlogs).await;
+    assert!(server.has_metric("gosentra_events_dropped_total{reason=\"shutdown\"} 0"));
+    let mut agent = server.connect("remoted");
+    for counter in 0..200 {
+        server.send(&mut agent, b"1:/a:a line", counter);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !server.has_metric("gosentra_events_received_total{mq=\"1\"} 200") {
+        assert!(Instant::now() < deadline, "not received");
+        sleep(Duration::from_millis(20));
+    }
+    assert!(server.has_metric("gosentra_vlogs_up 0"));
+
+    server.terminate();
+    let errors = server.errors_until_end(Duration::from_millis(9_500));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["fields"]["lines"], 200, "{errors:?}");
+    // It was still connected at the signal.
+    let agents = server.store.list_agents().await.unwrap();
+    assert_eq!(agents[0].status, "disconnected");
 }

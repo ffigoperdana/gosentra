@@ -3,15 +3,17 @@
 use std::error::Error;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Args, Parser, Subcommand, value_parser};
+use gosentra_decode::{Decoder, GeoIp, SourceMap, TrustedProxies};
 use gosentra_ingest::QueueLimits;
-use gosentra_store::{KeySeal, Store};
+use gosentra_store::{KeySeal, Store, VlogsClient};
+use ipnet::IpNet;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -31,7 +33,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Command {
     /// Serve agents until SIGTERM or Ctrl-C.
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Manage enrollment tokens.
     #[command(subcommand)]
     Token(TokenCommand),
@@ -48,7 +50,9 @@ pub enum TokenCommand {
 
 #[derive(Subcommand)]
 pub enum AgentCommand {
-    /// Print id, name and enrollment time of each agent.
+    /// Print id, name, status and time of the last message of each agent.
+    ///
+    /// The status is as the running server last saved it, every 10 seconds.
     List(DataDir),
     /// Let an agent connect again after it was restored from an old copy.
     ///
@@ -113,6 +117,57 @@ pub struct ServeArgs {
     )]
     event_queue_bytes: u64,
 
+    /// Where VictoriaLogs listens, which stores the log lines. There is no TLS,
+    /// so it should be on this host.
+    #[arg(
+        long,
+        env = "GOSENTRA_VICTORIA_LOGS_URL",
+        value_name = "URL",
+        default_value = "http://127.0.0.1:9428"
+    )]
+    victoria_logs_url: String,
+
+    /// Own proxies whose word about the client's address counts, such as
+    /// 192.0.2.10,2001:db8::1.
+    ///
+    /// List addresses of single proxies only, never networks that also hold
+    /// clients: every address in them can name any client. Cloudflare's ranges
+    /// are always included.
+    #[arg(
+        long,
+        env = "GOSENTRA_TRUSTED_PROXIES",
+        value_name = "CIDR,...",
+        value_parser = parse_proxies,
+        default_value = "",
+        hide_default_value = true
+    )]
+    trusted_proxies: ProxyList,
+
+    /// Decoder for the log files that match a pattern, such as
+    /// '/srv/*/access.log=nginx-access'. Can be repeated.
+    ///
+    /// The first pattern that matches counts, before the built-in ones. Its *
+    /// also matches slashes. Several entries can be separated by semicolons,
+    /// which is the way to have more than one in the environment variable.
+    /// Decoders: nginx-access, nginx-error, bunkerweb-access, bunkerweb-error,
+    /// laravel, auth, syslog, json, raw.
+    #[arg(
+        long,
+        env = "GOSENTRA_DECODER_MAP",
+        value_name = "PATTERN=DECODER",
+        value_parser = parse_decoder_rules
+    )]
+    decoder_map: Vec<DecoderRules>,
+
+    /// GeoIP database of countries or cities, in MaxMind's format. Replace it
+    /// with mv only, it is then loaded within 10 seconds.
+    #[arg(long, env = "GOSENTRA_GEOIP_CITY_FILE", value_name = "FILE")]
+    geoip_city_file: Option<PathBuf>,
+
+    /// GeoIP database of network operators, like the one of cities.
+    #[arg(long, env = "GOSENTRA_GEOIP_ASN_FILE", value_name = "FILE")]
+    geoip_asn_file: Option<PathBuf>,
+
     /// Answer integrity checks with no_data, so agents send their full state.
     #[arg(
         long,
@@ -167,6 +222,83 @@ impl ServeArgs {
             bytes_per_agent: (bytes / 8).max(MIN_QUEUE_BYTES),
         }
     }
+
+    /// Checked here and not while parsing, because clap would quote the address,
+    /// and with it a password that somebody put there.
+    pub fn vlogs(&self) -> Result<VlogsClient, String> {
+        VlogsClient::new(&self.victoria_logs_url)
+            .map_err(|err| format!("--victoria-logs-url: {err}"))
+    }
+
+    pub fn proxies(&self) -> TrustedProxies {
+        TrustedProxies::new(self.trusted_proxies.0.clone())
+    }
+
+    pub fn sources(&self) -> Result<SourceMap, String> {
+        let rules: Vec<_> = self
+            .decoder_map
+            .iter()
+            .flat_map(|rules| rules.0.clone())
+            .collect();
+        SourceMap::new(&rules).map_err(|err| format!("--decoder-map: {err}"))
+    }
+
+    pub fn geoip(&self) -> Result<GeoIp, String> {
+        let open = |option: &str, city: &Option<PathBuf>, asn: &Option<PathBuf>| {
+            GeoIp::open(city.clone(), asn.clone()).map_err(|err| {
+                let cause = err.source().map(ToString::to_string).unwrap_or_default();
+                format!("{option}: {err}: {cause}")
+            })
+        };
+        // First the one alone, which tells whose file is at fault.
+        open("--geoip-city-file", &self.geoip_city_file, &None)?;
+        open(
+            "--geoip-asn-file",
+            &self.geoip_city_file,
+            &self.geoip_asn_file,
+        )
+    }
+}
+
+/// The value of `--trusted-proxies`.
+#[derive(Debug, Clone)]
+struct ProxyList(Vec<IpNet>);
+
+fn parse_proxies(list: &str) -> Result<ProxyList, String> {
+    let entries = list.split(',').map(str::trim);
+    entries
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let address = entry.parse::<IpAddr>().map(IpNet::from);
+            address
+                .or_else(|_| entry.parse())
+                .map_err(|_| format!("{entry:?} is not an IP address or network"))
+        })
+        .collect::<Result<_, _>>()
+        .map(ProxyList)
+}
+
+/// The entries in one value of `--decoder-map`.
+#[derive(Debug, Clone)]
+struct DecoderRules(Vec<(String, Decoder)>);
+
+/// Entries are not separated by commas, which a pattern may hold.
+fn parse_decoder_rules(list: &str) -> Result<DecoderRules, String> {
+    let entries = list.split(';').map(str::trim);
+    entries
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            // A path may hold the sign too, the name of a decoder does not.
+            let (pattern, decoder) = entry
+                .rsplit_once('=')
+                .map(|(pattern, decoder)| (pattern.trim(), decoder.trim()))
+                .filter(|(pattern, _)| !pattern.is_empty())
+                .ok_or_else(|| format!("{entry:?} is not of the form PATTERN=DECODER"))?;
+            let decoder = decoder.parse().map_err(|err| format!("{entry:?}: {err}"))?;
+            Ok((pattern.to_owned(), decoder))
+        })
+        .collect::<Result<_, _>>()
+        .map(DecoderRules)
 }
 
 impl DataDir {
@@ -233,12 +365,11 @@ pub async fn list_agents(data: DataDir) -> Result<(), Box<dyn Error>> {
     }
     let mut out = io::stdout().lock();
     for agent in agents {
-        let enrolled_at = utc(agent.enrolled_at)?;
-        writeln!(
-            out,
-            "{:<4} {:<24} enrolled {enrolled_at}",
-            agent.id, agent.name
-        )?;
+        write!(out, "{:<4} {:<24} {}", agent.id, agent.name, agent.status)?;
+        if let Some(last_seen_at) = agent.last_seen_at {
+            write!(out, "  last seen {}", utc(last_seen_at)?)?;
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
@@ -299,6 +430,7 @@ mod tests {
     use clap::CommandFactory;
 
     use super::*;
+    use crate::testutil::mmdb;
 
     /// What `read_master_key` answers for a file holding `content`.
     fn read(content: impl AsRef<[u8]>) -> Result<(), String> {
@@ -363,7 +495,7 @@ mod tests {
         let required = required.into_iter().chain(["--master-key-file=key"]);
         let cli = Cli::try_parse_from(required.chain(args.iter().copied()))?;
         match cli.command {
-            Command::Serve(args) => Ok(args),
+            Command::Serve(args) => Ok(*args),
             _ => unreachable!("not the serve command"),
         }
     }
@@ -393,6 +525,93 @@ mod tests {
         let args = ["--agent-idle-timeout=30"];
         assert_eq!(idle_timeout(&args), Duration::from_secs(30));
         assert!(parse_serve(&["--agent-idle-timeout=0"]).is_err());
+    }
+
+    /// The message that goes with refused arguments.
+    fn refusal(args: &[&str]) -> String {
+        let err = parse_serve(args).err().expect("bad arguments");
+        err.to_string()
+    }
+
+    #[test]
+    fn trusted_proxies_are_networks_or_single_addresses() {
+        let proxies = |args: &[&str]| parse_serve(args).unwrap().trusted_proxies.0;
+        assert_eq!(proxies(&[]), []);
+        assert_eq!(proxies(&["--trusted-proxies="]), []);
+        let list = "--trusted-proxies=192.0.2.10, 198.51.100.0/24,,2001:db8::1,";
+        let expected = ["192.0.2.10/32", "198.51.100.0/24", "2001:db8::1/128"];
+        assert_eq!(proxies(&[list]), expected.map(|net| net.parse().unwrap()));
+
+        for entry in ["192.0.2.300", "192.0.2.0/33", "proxy.example.internal"] {
+            let err = refusal(&[&format!("--trusted-proxies=192.0.2.10,{entry}")]);
+            assert!(err.contains("--trusted-proxies"), "{err}");
+            assert!(err.contains(&format!("{entry:?} is not")), "{err}");
+        }
+    }
+
+    #[test]
+    fn decoder_map_entries_come_from_every_occurrence() {
+        let args = parse_serve(&[
+            "--decoder-map=/srv/{a,b}/x.log=nginx-access",
+            "--decoder-map=/srv/c=d.log = laravel ;; /srv/*.txt=raw;",
+        ])
+        .unwrap();
+        let sources = args.sources().unwrap();
+        for (location, decoder) in [
+            ("/srv/b/x.log", Decoder::NginxAccess),
+            ("/srv/c=d.log", Decoder::Laravel),
+            ("/srv/nginx/access.txt", Decoder::Raw),
+            // The default patterns are still there.
+            ("/var/log/nginx/access.log", Decoder::NginxAccess),
+        ] {
+            assert_eq!(sources.decoder_for(location), decoder, "{location}");
+        }
+    }
+
+    #[test]
+    fn bad_decoder_map_entries_are_named() {
+        for entry in ["/a.log", "=json", "/a.log=", "/a.log=nginx", "/a.log=JSON"] {
+            let err = refusal(&[&format!("--decoder-map=/b.log=raw;{entry}")]);
+            assert!(err.contains("--decoder-map"), "{err}");
+            assert!(err.contains(&format!("{entry:?}")), "{err}");
+        }
+        let args = parse_serve(&["--decoder-map=/srv/[a=raw"]).unwrap();
+        let err = args.sources().unwrap_err();
+        assert!(err.starts_with("--decoder-map: "), "{err}");
+        assert!(err.contains("/srv/[a"), "{err}");
+    }
+
+    #[test]
+    fn victoria_logs_is_on_this_host_by_default() {
+        assert_eq!(
+            parse_serve(&[]).unwrap().victoria_logs_url,
+            "http://127.0.0.1:9428"
+        );
+        let url = "--victoria-logs-url=http://user:hunter2@192.0.2.10:9428";
+        let err = parse_serve(&[url]).unwrap().vlogs().err().unwrap();
+        assert!(err.starts_with("--victoria-logs-url: "), "{err}");
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn geoip_errors_name_the_option() {
+        let city = format!("--geoip-city-file={}", mmdb("GeoIP2-City-Test").display());
+        let asn = format!("--geoip-asn-file={}", mmdb("GeoLite2-ASN-Test").display());
+        let geoip = |args: &[&str]| parse_serve(args).unwrap().geoip();
+        let geo = geoip(&[&city, &asn])
+            .unwrap()
+            .lookup([81, 2, 69, 160].into());
+        assert_eq!(geo.city.as_deref(), Some("London"));
+        assert!(geoip(&[]).is_ok());
+
+        let missing = "--geoip-asn-file=/nowhere/asn.mmdb";
+        let err = geoip(&[&city, missing]).err().unwrap();
+        assert!(err.starts_with("--geoip-asn-file: "), "{err}");
+        assert!(err.contains("/nowhere/asn.mmdb"), "{err}");
+        assert!(err.contains("No such file"), "{err}");
+        let missing = "--geoip-city-file=/nowhere/city.mmdb";
+        let err = geoip(&[missing, &asn]).err().unwrap();
+        assert!(err.starts_with("--geoip-city-file: "), "{err}");
     }
 
     #[test]

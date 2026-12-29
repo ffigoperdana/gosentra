@@ -22,7 +22,7 @@ use tokio_util::task::TaskTracker;
 use crate::directory::AgentDirectory;
 use crate::dump::FrameDump;
 use crate::limits::{LogLimits, Slots, refuse_connection};
-use crate::queue::{EventQueue, IngestEvent, QueueLimits};
+use crate::queue::{EventQueue, IngestEvent, QueueLimits, QueueUsage};
 use crate::session::{Outbound, Service, Session, SessionError};
 
 /// Connections that have not proven to be from an agent, at once; further ones
@@ -113,6 +113,7 @@ impl Remoted {
     pub fn handle(&self) -> RemotedHandle {
         RemotedHandle {
             registry: self.service.registry.clone(),
+            queue: self.service.queue.usage(),
         }
     }
 
@@ -157,10 +158,12 @@ impl Remoted {
     }
 }
 
-/// Sends messages to connected agents and tells which ones are connected.
+/// Sends messages to connected agents, and tells which ones are connected and
+/// how full the event queue is.
 #[derive(Clone)]
 pub struct RemotedHandle {
     registry: Arc<Registry>,
+    queue: QueueUsage,
 }
 
 impl RemotedHandle {
@@ -182,6 +185,11 @@ impl RemotedHandle {
     /// All connected agents, sorted by id as text.
     pub fn sessions(&self) -> Vec<SessionInfo> {
         self.registry.infos()
+    }
+
+    /// The part of [`QueueLimits::bytes`] that is taken.
+    pub fn queue_bytes(&self) -> usize {
+        self.queue.bytes()
     }
 }
 
