@@ -161,17 +161,22 @@ impl Store {
     ) -> Result<u32, StoreError> {
         // A time outside of what the counter can hold must not use it up.
         let now = u32::try_from(now.unix_timestamp()).unwrap_or(0);
+        // Without a transaction, sqlx would return the row but not the error if
+        // committing it fails.
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
         let reserved: Option<i64> = sqlx::query_scalar(
             "UPDATE agents SET tx_global = MAX(tx_global + 1, ?) WHERE id = ? RETURNING tx_global",
         )
         .bind(now)
         .bind(row_id(agent_id)?)
-        .fetch_optional(&self.writer)
+        .fetch_optional(&mut *tx)
         .await?;
         let reserved = reserved.ok_or(StoreError::UnknownAgent)?;
-        u32::try_from(reserved).map_err(|_| {
+        let reserved = u32::try_from(reserved).map_err(|_| {
             StoreError::Corrupt(format!("agent {agent_id}: its outgoing counter ran out"))
-        })
+        })?;
+        tx.commit().await?;
+        Ok(reserved)
     }
 
     /// Saves the highest counter received per agent id, as given: after a reset
@@ -583,6 +588,44 @@ mod tests {
             assert!(store.take_counter_reset("001").await.unwrap());
             assert!(!store.take_counter_reset("001").await.unwrap());
         }
+    }
+
+    /// Stands in for a full disk, which also shows only when SQLite commits. An
+    /// unreported failure would let a counter be used twice.
+    #[tokio::test]
+    async fn failed_commits_are_reported() {
+        let (_dir, store) = store_with_agents().await;
+        assert!(store.request_counter_reset("web01").await.unwrap());
+        let reserved = store.reserve_tx_global("001", NOW).await.unwrap();
+        // A deferred foreign key is checked by the commit, not by the statement.
+        for sql in [
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE child (id INTEGER REFERENCES parent DEFERRABLE INITIALLY DEFERRED)",
+            "CREATE TRIGGER broken AFTER UPDATE ON agents BEGIN INSERT INTO child VALUES (1); END",
+        ] {
+            sqlx::query(sql).execute(&store.writer).await.unwrap();
+        }
+
+        let errors = [
+            store.reserve_tx_global("001", NOW).await.err(),
+            store.save_rx(&[("001".into(), 7)]).await.err(),
+            store.request_counter_reset("web02").await.err(),
+            store.take_counter_reset("001").await.err(),
+        ];
+        for (call, err) in errors.iter().enumerate() {
+            let text = err.as_ref().map(ToString::to_string).unwrap_or_default();
+            assert!(text.contains("FOREIGN KEY"), "call {call}: {err:?}");
+        }
+
+        sqlx::query("DROP TRIGGER broken")
+            .execute(&store.writer)
+            .await
+            .unwrap();
+        assert_eq!(rx_seqs(&store).await, [0, 0]);
+        assert!(!store.take_counter_reset("002").await.unwrap());
+        assert!(store.take_counter_reset("001").await.unwrap());
+        let next = store.reserve_tx_global("001", NOW).await.unwrap();
+        assert_eq!(next, reserved + 1);
     }
 
     /// Anyone who replays a recorded message can trigger the question.
