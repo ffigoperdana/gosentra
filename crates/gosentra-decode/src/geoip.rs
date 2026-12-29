@@ -78,7 +78,9 @@ impl GeoIp {
     /// Loads the files that have changed and tells whether there were any.
     ///
     /// A file that cannot be loaded is an error and leaves its old database in
-    /// use. The other file is loaded nevertheless.
+    /// use. The other file is loaded nevertheless, so it may have been reloaded
+    /// although an error comes back. If both fail, the error is the one of the
+    /// city database.
     pub fn reload_if_changed(&self) -> Result<bool, GeoIpError> {
         let [city, asn] = [&self.city, &self.asn].map(|database| {
             database

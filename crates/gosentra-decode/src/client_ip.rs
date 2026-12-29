@@ -3,8 +3,8 @@
 //! Operators block addresses by this result. A header therefore only counts if
 //! a trusted proxy vouches for it.
 
-use std::iter;
 use std::net::IpAddr;
+use std::{iter, mem};
 
 use ipnet::{IpNet, Ipv4Net};
 
@@ -54,6 +54,8 @@ pub struct ClientIp {
 }
 
 impl TrustedProxies {
+    /// `own` holds the addresses of single proxies, never networks that also
+    /// hold clients. Cloudflare's ranges are trusted without being listed.
     pub fn new(own: Vec<IpNet>) -> TrustedProxies {
         TrustedProxies {
             own: own.into_iter().map(canonical).collect(),
@@ -66,6 +68,11 @@ impl TrustedProxies {
     /// Only one Cloudflare hop is skipped. Cloudflare appends exactly what
     /// connected to it, so that is the client even if it is Cloudflare's own,
     /// such as a Worker, which may have made up all that precedes it.
+    ///
+    /// Cloudflare's headers are believed for every site, which is only right
+    /// for sites behind Cloudflare. For a DNS-only site, someone with a Worker
+    /// can name any address, so a later phase must take the site's mode into
+    /// account before it offers a block.
     pub fn client_ip(&self, event: &Event) -> Option<ClientIp> {
         let peer = event.peer_ip?.to_canonical();
         // Anyone else can send whatever headers it likes.
@@ -82,7 +89,8 @@ impl TrustedProxies {
 
     /// The client that the headers of a trusted proxy name.
     fn behind(&self, peer: IpAddr, event: &Event) -> Option<IpAddr> {
-        // Cloudflare overwrites what the client sent. Other proxies pass it on.
+        // Cloudflare overwrites what a visitor sent, though a Worker can choose
+        // it for destinations outside Cloudflare. Other proxies pass it on.
         if self.is_cloudflare(peer)
             && let Some(Ok(ip)) = event.cf_connecting_ip.as_deref().map(str::parse::<IpAddr>)
         {
@@ -98,12 +106,14 @@ impl TrustedProxies {
             .map(|ip| ip.to_canonical());
         let mut passed_cloudflare = false;
         iter::once(peer).chain(forwarded_for).find(|&ip| {
-            if self.is_own(ip) {
-                return false;
+            // Asked first, so that listing Cloudflare's ranges as own proxies
+            // does not skip every hop of theirs.
+            if self.is_cloudflare(ip) {
+                // The first one is skipped, any later one is the client.
+                mem::replace(&mut passed_cloudflare, true)
+            } else {
+                !self.is_own(ip)
             }
-            let skip = !passed_cloudflare && self.is_cloudflare(ip);
-            passed_cloudflare |= skip;
-            !skip
         })
     }
 
@@ -246,6 +256,15 @@ mod tests {
         let chain = format!("198.51.100.9, {CF2}");
         let from_edge = event(CF, Some(&chain), None);
         assert_eq!(trusted().client_ip(&from_edge), client(CF2, true));
+    }
+
+    #[test]
+    fn listing_cloudflare_as_own_proxy_keeps_the_one_hop_rule() {
+        let own = ["192.0.2.10/32", "173.245.48.0/20", "2a06:98c0::/29"];
+        let proxies = TrustedProxies::new(own.map(|net| net.parse().unwrap()).to_vec());
+        let chain = format!("198.51.100.9, {CF2}, {CF}");
+        let event = event("192.0.2.10", Some(&chain), None);
+        assert_eq!(proxies.client_ip(&event), client(CF2, true));
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! Lookups in MaxMind's test databases, see `fixtures/mmdb/README.md`.
 
-use std::fs;
+use std::fs::{self, File};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::Duration;
 
 use gosentra_decode::{Geo, GeoIp};
 use tempfile::TempDir;
@@ -149,6 +150,34 @@ fn reloads_a_replaced_file() {
     assert!(geoip.reload_if_changed().unwrap());
     assert_eq!(geoip.lookup(ip("1.0.0.1")).asn, Some(15169));
     assert!(!geoip.reload_if_changed().unwrap());
+}
+
+#[test]
+fn reloads_a_file_of_the_same_size_with_another_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = copy(&dir, "city.mmdb", CITY);
+    let geoip = GeoIp::open(Some(path.clone()), None).unwrap();
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+
+    let mut database = fs::read(&path).unwrap();
+    for start in 0..database.len() - 5 {
+        if database[start..].starts_with(b"London") {
+            database[start..start + 6].copy_from_slice(b"Londum");
+        }
+    }
+    replace(&path, &database);
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(modified + Duration::from_secs(1))
+        .unwrap();
+
+    assert!(geoip.reload_if_changed().unwrap());
+    assert_eq!(
+        geoip.lookup(ip("81.2.69.142")).city.as_deref(),
+        Some("Londum")
+    );
 }
 
 #[test]
