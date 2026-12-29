@@ -53,7 +53,18 @@ struct Service {
 }
 
 impl Authd {
+    /// Fails with `InvalidInput` for a password that is empty or has a space.
     pub async fn bind(cfg: AuthdConfig, keys: Arc<KeyStore>) -> io::Result<Authd> {
+        // An empty password protects nothing, and the request parser ends a
+        // password at the first space.
+        if let Some(password) = &cfg.password
+            && (password.is_empty() || password.contains(' '))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "enrollment password must be non-empty and without spaces",
+            ));
+        }
         let acceptor = tls_acceptor(&cfg.tls_dir)?;
         let listener = TcpListener::bind(cfg.addr).await?;
         Ok(Authd {
@@ -138,8 +149,10 @@ impl Service {
             .ok_or(EnrollError::InvalidRequest)?;
         let request = parse_enroll_request(line)?;
         if let Some(expected) = &self.password {
-            let given = request.password.unwrap_or_default();
-            if !bool::from(given.as_bytes().ct_eq(expected.as_bytes())) {
+            let matches = request
+                .password
+                .is_some_and(|given| bool::from(given.as_bytes().ct_eq(expected.as_bytes())));
+            if !matches {
                 return Err(EnrollError::InvalidPassword);
             }
         }

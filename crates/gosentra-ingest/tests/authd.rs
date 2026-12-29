@@ -158,6 +158,22 @@ async fn rejects_missing_password_when_required() {
 }
 
 #[tokio::test]
+async fn bind_rejects_unusable_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap());
+
+    // Empty would admit anyone; with a space it could never match.
+    for password in ["", "two words"] {
+        let cfg = config(Some(password), &dir.path().join("tls"));
+        let err = Authd::bind(cfg, keys.clone())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("bind accepted {password:?}"));
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[tokio::test]
 async fn allows_no_password_when_not_configured() {
     let server = start(None).await;
     let response = ask(server.addr, b"OSSEC A:'web01'\n").await;

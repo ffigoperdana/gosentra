@@ -14,7 +14,10 @@ const MAX_ID: u32 = 99_999_999;
 /// The enrolled agents, kept in memory and mirrored to a `client.keys` file.
 pub struct KeyStore {
     path: PathBuf,
+    /// Only locked briefly, so readers never wait for the disk.
     agents: Mutex<Vec<AgentKey>>,
+    /// Held for a whole enrollment: one writer at a time.
+    writer: Mutex<()>,
 }
 
 impl KeyStore {
@@ -32,6 +35,7 @@ impl KeyStore {
         Ok(KeyStore {
             path,
             agents: Mutex::new(agents),
+            writer: Mutex::new(()),
         })
     }
 
@@ -40,7 +44,9 @@ impl KeyStore {
         if validate_agent_name(name).is_err() {
             return Err(EnrollError::InvalidName(name.to_owned()));
         }
-        let mut agents = self.lock();
+        // Guards no data, so a poisoned lock needs no recovery beyond taking it.
+        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let agents = self.list();
         // Taken before the replaced entry is removed, so its id is not reused.
         let highest = agents.iter().filter_map(|k| k.id.parse::<u32>().ok()).max();
         let id = highest.unwrap_or(0) + 1;
@@ -54,8 +60,8 @@ impl KeyStore {
             raw_key: generate_raw_key(&mut rand::rng()),
         };
 
-        let mut updated: Vec<AgentKey> =
-            agents.iter().filter(|k| k.name != name).cloned().collect();
+        let mut updated = agents;
+        updated.retain(|k| k.name != name);
         updated.push(key.clone());
         let text: String = updated
             .iter()
@@ -63,7 +69,7 @@ impl KeyStore {
             .collect();
         write_atomic(&self.path, text.as_bytes())
             .map_err(|err| EnrollError::Internal(format!("writing {:?}: {err}", self.path)))?;
-        *agents = updated;
+        *self.lock() = updated;
         Ok(key)
     }
 
@@ -212,6 +218,33 @@ mod tests {
         assert_eq!(mode(), 0o600);
         keys.enroll("web01").unwrap();
         assert_eq!(mode(), 0o600);
+    }
+
+    #[test]
+    fn concurrent_enrollments_get_distinct_ids() {
+        const THREADS: usize = 16;
+        let (_dir, path, keys) = store();
+        let start = std::sync::Barrier::new(THREADS);
+
+        let mut added: Vec<AgentKey> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|n| {
+                    let (keys, start) = (&keys, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        keys.enroll(&format!("web{n:02}")).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        added.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids: Vec<_> = added.iter().map(|k| k.id.clone()).collect();
+        let expected: Vec<_> = (1..=THREADS).map(|n| format!("{n:03}")).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(keys.list(), added);
+        assert_eq!(KeyStore::open(&path).unwrap().list(), added);
     }
 
     #[test]
