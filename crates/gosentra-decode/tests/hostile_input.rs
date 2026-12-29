@@ -36,18 +36,19 @@ const LINES: [&str; 5] = [
 ];
 
 /// The same for decoders that report no status.
-const LINES_WITHOUT_STATUS: [&str; 7] = [
+const LINES_WITHOUT_STATUS: [&str; 8] = [
     r#"2026/12/29 10:00:00 [error] 12#12: *5 open() "/srv/x" failed (2: No such file or directory), client: 203.0.113.7, server: a, request: "GET /x HTTP/1.1", upstream: "http://a/", host: "a", referrer: "https://a/""#,
     "[2026-12-29T10:00:00+07:00] production.ERROR: boom\n#0 a.php(1)",
     "2026-12-29T10:00:00+07:00 web01 sshd[99]: Failed password for invalid user a b from 203.0.113.7 port 4242 ssh2",
     "Dec 29 10:00:00 web01 sshd[99]: Accepted publickey for ops from 203.0.113.7 port 4242 ssh2: ED25519 SHA256:x",
     "Dec  9 10:00:00 web01 sshd-session[99]: Connection closed by invalid user a 203.0.113.7 port 4242 [preauth]",
     "Dec 29 10:00:00 web01 sshd[99]: Received disconnect from 203.0.113.7 port 4242:11: Bye Bye [preauth]",
+    "Dec 29 10:00:00 web01 sshd[99]: message repeated 2 times: [ Failed password for ops from 203.0.113.7 port 4242 ssh2]",
     "Dec 29 10:00:00 web01 sudo:   ops : TTY=pts/0 ; COMMAND=/bin/ls",
 ];
 
 /// Text that a client may send to imitate parts of a log line.
-const IMITATIONS: [&str; 34] = [
+const IMITATIONS: [&str; 36] = [
     "\"",
     "\\",
     "\\\"",
@@ -82,6 +83,8 @@ const IMITATIONS: [&str; 34] = [
     " [preauth]",
     "invalid user ",
     ":11: ",
+    " ssh2]",
+    "message repeated 2 times: [ ",
 ];
 
 fn client_text() -> impl Strategy<Value = String> {
@@ -386,16 +389,20 @@ proptest! {
                 (format!("Received disconnect from {peer} port 4242:11: {text}"), true),
                 (format!("Received disconnect from {peer} port 4242:11: {text} [preauth]"), true),
             ] {
-                let line = format!("2026-12-29T10:00:00+07:00 web01 sshd[99]: {message}");
-                for decoder in [Decoder::Auth, Decoder::Syslog] {
-                    let Decoded { event, parsed } = decoder.decode(&line);
-                    prop_assert!(parsed);
-                    prop_assert_eq!((event.time, event.status_code), (Some(TIME), None));
-                    prop_assert_eq!(event.message.as_ref(), Some(&message));
-                    prop_assert!(
-                        event.peer_ip == peer.parse().ok() || (event.peer_ip.is_none() && !is_clear),
-                        "{message}"
-                    );
+                // How rsyslog writes the same message again.
+                let repeated = format!("message repeated 2 times: [ {message}]");
+                for message in [message, repeated] {
+                    let line = format!("2026-12-29T10:00:00+07:00 web01 sshd[99]: {message}");
+                    for decoder in [Decoder::Auth, Decoder::Syslog] {
+                        let Decoded { event, parsed } = decoder.decode(&line);
+                        prop_assert!(parsed);
+                        prop_assert_eq!((event.time, event.status_code), (Some(TIME), None));
+                        prop_assert_eq!(event.message.as_ref(), Some(&message));
+                        prop_assert!(
+                            event.peer_ip == peer.parse().ok() || (event.peer_ip.is_none() && !is_clear),
+                            "{message}"
+                        );
+                    }
                 }
             }
         }

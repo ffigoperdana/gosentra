@@ -3,6 +3,9 @@
 //! The user name in a message from sshd is what the client sent, spaces
 //! included, and so are the reason of a disconnect and the name in a
 //! certificate. They can imitate the rest of the message.
+//!
+//! rsyslog can replace repeated lines by one with their number, which stays in
+//! the message only: how often such a line counts is up to the rules.
 
 use std::net::IpAddr;
 
@@ -28,7 +31,7 @@ pub(crate) fn decode(line: &str) -> Option<Event> {
     let (tag, message) = rest.split_once(' ').unwrap_or((rest, ""));
     let program = program(tag)?;
     let (peer_ip, user) = match program {
-        "sshd" | "sshd-session" => sshd(message).unzip(),
+        "sshd" | "sshd-session" => sshd(repeated(message).unwrap_or(message)).unzip(),
         "sudo" => (None, sudo_user(message)),
         _ => (None, None),
     };
@@ -76,6 +79,14 @@ fn program(tag: &str) -> Option<&str> {
         .and_then(|tag| tag.rsplit_once('['))
         .map_or(tag, |(name, _pid)| name);
     (!name.is_empty()).then_some(name)
+}
+
+/// The text in rsyslog's `message repeated 2 times: [ ...]`.
+fn repeated(message: &str) -> Option<&str> {
+    let (times, rest) = after(message, &["message repeated "])?.split_once(" times: [ ")?;
+    http::number(times)?;
+    let text = rest.strip_suffix(']')?;
+    Some(text.strip_suffix(' ').unwrap_or(text))
 }
 
 /// The address and user name in a message from sshd. Only messages of a known
@@ -486,6 +497,86 @@ mod tests {
             "Did not receive identification string from 203.0.113.7 port 1",
         ] {
             assert_eq!(sshd(message), (None, None), "{message}");
+        }
+    }
+
+    #[test]
+    fn reads_repeated_messages() {
+        let message =
+            "message repeated 2 times: [ Failed password for root from 203.0.113.7 port 4242 ssh2]";
+        let line = format!("Dec 29 10:00:00 web01 sshd[99]: {message}");
+        for decoder in [Decoder::Auth, Decoder::Syslog] {
+            let decoded = decoder.decode(&line);
+            assert!(decoded.parsed);
+            assert_eq!(
+                decoded.event,
+                Event {
+                    source: "auth",
+                    kind: "syslog",
+                    peer_ip: Some(PEER),
+                    user: Some("root".to_owned()),
+                    program: Some("sshd".to_owned()),
+                    message: Some(message.to_owned()),
+                    ..Event::default()
+                }
+            );
+        }
+
+        for (inner, user) in [
+            ("Invalid user admin from 203.0.113.7 port 1 ", Some("admin")),
+            (
+                "Connection closed by invalid user admin 203.0.113.7 port 1 [preauth]",
+                Some("admin"),
+            ),
+            (
+                "Received disconnect from 203.0.113.7 port 1:11: Bye Bye [preauth]",
+                None,
+            ),
+        ] {
+            let user = user.map(str::to_owned);
+            let message = format!("message repeated 10 times: [ {inner}]");
+            assert_eq!(sshd(&message), (Some(PEER), user), "{message}");
+        }
+    }
+
+    #[test]
+    fn user_names_that_imitate_the_end_of_a_repeated_message_do_not_replace_the_address() {
+        let forged = "x from 192.0.2.66 port 1 ssh2]";
+        for message in [
+            format!("Failed password for invalid user {forged} from 203.0.113.7 port 4242 ssh2"),
+            format!("Invalid user {forged} from 203.0.113.7 port 4242"),
+            format!("Connection closed by invalid user {forged} 203.0.113.7 port 4242 [preauth]"),
+        ] {
+            let real = (Some(PEER), Some(forged.to_owned()));
+            assert_eq!(sshd(&message), real, "{message}");
+            let repeated = format!("message repeated 2 times: [ {message}]");
+            assert_eq!(sshd(&repeated), real, "{repeated}");
+        }
+    }
+
+    #[test]
+    fn other_repeated_messages_name_nobody() {
+        let login = "Failed password for root from 203.0.113.7 port 4242 ssh2";
+        for message in [
+            "message repeated 2 times: [ Server listening on 203.0.113.7 port 22.]".to_owned(),
+            "message repeated 2 times: [ ]".to_owned(),
+            "message repeated 2 times: []".to_owned(),
+            // rsyslog shortens the text, here in the name in a certificate.
+            format!(
+                "message repeated 2 times: [ {login}: ED25519-CERT SHA256:abc ID x from 192.0.2.66 port 1 ssh2]"
+            ),
+            // Not exactly the wrapper.
+            format!("message repeated 2 times: [ {login}"),
+            format!("message repeated 2 times: [ {login}] x"),
+            format!("message repeated 2 times: [ {login}  ]"),
+            format!("message repeated 2 times: [{login}]"),
+            format!("message repeated  times: [ {login}]"),
+            format!("message repeated two times: [ {login}]"),
+            format!("x message repeated 2 times: [ {login}]"),
+            format!("message repeated 2 times: [ message repeated 2 times: [ {login}]]"),
+            format!("{login}]"),
+        ] {
+            assert_eq!(sshd(&message), (None, None), "{message}");
         }
     }
 
