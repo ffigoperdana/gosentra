@@ -2,13 +2,13 @@
 
 Hampir semua domain lewat Cloudflare. Kalau BunkerWeb tidak diatur, `access.log` berisi IP Cloudflare, sehingga deteksi dan blokir tidak berguna. Cek ini di server pertama, sebelum agent dipasang luas.
 
-Butuh BunkerWeb **1.5 atau lebih baru**. Format access log teks baru aman dibaca mulai 1.5: versi lama memakai nginx yang menerima `Host` berisi spasi, sehingga client bisa memalsukan IP di log.
+Langkah di bawah untuk BunkerWeb **1.6**. Format access log teks tidak aman dibaca dari versi sebelum 1.5: nginx-nya menerima `Host` berisi spasi, sehingga client bisa memalsukan IP di log.
 
 Nama setting di bawah sudah dicocokkan dengan dokumentasi resmi (`docs.bunkerweb.io/latest`, 30 Desember 2026). Belum diuji di server.
 
 ## 1. Catat IP asli
 
-Di `/etc/bunkerweb/variables.env` (paket Linux) atau environment `bw-scheduler` (Docker):
+Di `/etc/bunkerweb/variables.env` (paket Linux), atau di environment container `bunkerweb` **dan** `bw-scheduler` (Docker):
 
 ```
 USE_REAL_IP=yes
@@ -20,7 +20,29 @@ Daftar range di atas per 29 Desember 2026, dari `https://www.cloudflare.com/ips-
 
 `REAL_IP_FROM` berisi siapa yang dipercaya menyebut IP client. **Jangan memasukkan alamat yang juga dipakai pengunjung langsung.** Khususnya FortiGate: pastikan ia meneruskan IP sumber apa adanya (tanpa NAT sumber). Kalau FortiGate mengganti IP sumber dengan IP-nya sendiri, Cloudflare dan pengunjung langsung tidak bisa dibedakan; mempercayai IP FortiGate berarti siapa pun bisa memalsukan `CF-Connecting-IP`. Perbaiki NAT-nya, jangan ditambahkan ke daftar.
 
-Terapkan dengan me-restart atau reload BunkerWeb sesuai cara pasangmu.
+### Situs DNS-only dan Cloudflare Worker
+
+**Range Cloudflare dipakai bersama oleh semua pelanggannya**, bukan hanya oleh zone-mu. Lewat Worker, siapa pun bisa mengirim request langsung ke server dari range itu dengan `CF-Connecting-IP` berisi alamat karangan.
+
+- Situs DNS-only tidak lewat Cloudflare, jadi biarkan `USE_REAL_IP=no`. Setting ini bisa per situs (multisite, diawali nama server):
+
+  ```
+  MULTISITE=yes
+  SERVER_NAME=app.example.internal internal.example.internal
+  USE_REAL_IP=yes
+  internal.example.internal_USE_REAL_IP=no
+  ```
+
+- Untuk situs proxied, pasang Authenticated Origin Pulls dengan sertifikatmu sendiri (sertifikat bawaan Cloudflare hanya membuktikan request datang dari jaringan Cloudflare), atau cek dulu alamatnya di log event Cloudflare sebelum memblokir.
+
+Ini hanya membetulkan log BunkerWeb; log server aplikasi di belakangnya tetap bisa menyebut alamat karangan untuk request seperti itu.
+
+### Terapkan
+
+Restart, bukan reload.
+
+- Paket Linux: `sudo systemctl restart bunkerweb`, lalu `sudo systemctl restart bunkerweb-scheduler`.
+- Docker: buat ulang kedua container, misalnya `docker compose up -d --force-recreate bunkerweb bw-scheduler`.
 
 ## 2. Cek hasilnya
 
@@ -42,7 +64,7 @@ Biarkan `LOG_FORMAT` bawaan; GoSentra membacanya.
 
 ### Paket Linux
 
-Log sudah ada di `/var/log/bunkerweb/`. Tambahkan ke `/var/ossec/etc/ossec.conf`, lalu restart `wazuh-agent`:
+Log sudah ada di `/var/log/bunkerweb/`. Rotasi bawaan paket memakai `copytruncate`: baris yang ditulis di antara penyalinan dan pemotongan file hilang. Tambahkan ke `/var/ossec/etc/ossec.conf`, lalu restart `wazuh-agent`:
 
 ```xml
 <localfile>
@@ -62,7 +84,24 @@ Bawaannya log hanya keluar di `docker logs`. Agent butuh file biasa di host, jad
 1. Di host, buat `/var/log/bunkerweb/` yang bisa ditulis oleh user di dalam container `bunkerweb`.
 2. Pasang folder itu ke container `bunkerweb`, di path yang **bukan** `/var/log/bunkerweb`: `-v /var/log/bunkerweb:/var/log/gosentra`.
 3. Set `ACCESS_LOG=/var/log/gosentra/access.log` dan `ERROR_LOG=/var/log/gosentra/error.log`.
-4. Pasang logrotate di host untuk folder itu dengan `copytruncate` (nginx di dalam container tidak diberi tahu bahwa file diganti), karena Docker tidak merotasi file ini.
-5. Konfigurasi agent sama dengan paket Linux.
+4. Konfigurasi agent sama dengan paket Linux (`<location>` tetap path di host).
+5. Docker tidak merotasi file ini, jadi pasang logrotate di host, misalnya `/etc/logrotate.d/bunkerweb-docker`. File diganti nama, lalu nginx disuruh membuka log baru (`USR1`). Jangan pakai `copytruncate`, karena baris bisa hilang. Ganti `bunkerweb` di `docker exec` dengan nama container-mu:
+
+   ```
+   /var/log/bunkerweb/*.log {
+       daily
+       rotate 14
+       missingok
+       notifempty
+       compress
+       delaycompress
+       sharedscripts
+       postrotate
+           docker exec bunkerweb sh -c 'kill -USR1 "$(cat /var/run/bunkerweb/nginx.pid)"'
+       endscript
+   }
+   ```
+
+   Folder log harus dimiliki user container dengan mode `0755`; logrotate menolak folder yang bisa ditulis oleh grup selain root atau oleh semua orang. Coba dulu dengan `logrotate -f`, lalu pastikan baris baru masuk ke `access.log`.
 
 Sesudah ini `docker logs` tidak lagi memuat access log. Jangan arahkan agent ke file JSON log Docker atau ke syslog: barisnya terbungkus format lain dan tidak terbaca field-nya.
