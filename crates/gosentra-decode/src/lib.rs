@@ -1,0 +1,161 @@
+//! Turns log lines into structured fields: pure text handling, no I/O.
+
+mod bunkerweb;
+mod event;
+mod http;
+mod json;
+
+use std::str::FromStr;
+
+use thiserror::Error;
+
+pub use event::{Decoded, Event};
+
+/// How to read the lines of a log file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decoder {
+    NginxAccess,
+    NginxError,
+    BunkerwebAccess,
+    BunkerwebError,
+    Laravel,
+    Auth,
+    Syslog,
+    Json,
+    Raw,
+}
+
+impl Decoder {
+    /// Reads one line, without its line ending.
+    pub fn decode(self, line: &str) -> Decoded {
+        let (source, kind) = self.labels();
+        let fields = match self {
+            Self::NginxAccess => access(line, http::decode),
+            Self::BunkerwebAccess => access(line, bunkerweb::decode),
+            Self::Json => json::decode(line),
+            Self::Raw => Some(Event::default()),
+            Self::NginxError | Self::BunkerwebError | Self::Laravel | Self::Auth | Self::Syslog => {
+                None
+            }
+        };
+        Decoded {
+            parsed: fields.is_some(),
+            event: Event {
+                source,
+                kind,
+                ..fields.unwrap_or_default()
+            },
+        }
+    }
+
+    /// `Event::source` and `Event::kind`.
+    fn labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::NginxAccess => ("nginx", "access"),
+            Self::NginxError => ("nginx", "error"),
+            Self::BunkerwebAccess => ("bunkerweb", "access"),
+            Self::BunkerwebError => ("bunkerweb", "error"),
+            Self::Laravel => ("laravel", "app"),
+            Self::Auth => ("auth", "syslog"),
+            Self::Syslog => ("raw", "syslog"),
+            Self::Json => ("json", "log"),
+            Self::Raw => ("raw", "log"),
+        }
+    }
+}
+
+/// Reads an access log that holds either JSON or lines for `decode_text`.
+fn access(line: &str, decode_text: fn(&str) -> Option<Event>) -> Option<Event> {
+    // BunkerWeb's text lines start with the requested host, which older nginx
+    // versions let a client start with a brace.
+    if line.starts_with('{')
+        && let Some(event) = json::decode(line)
+    {
+        return Some(Event {
+            message: None,
+            ..event
+        });
+    }
+    decode_text(line)
+}
+
+/// The text is not the name of a decoder.
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("unknown decoder {0:?}")]
+pub struct UnknownDecoder(String);
+
+impl FromStr for Decoder {
+    type Err = UnknownDecoder;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Ok(match name {
+            "nginx-access" => Self::NginxAccess,
+            "nginx-error" => Self::NginxError,
+            "bunkerweb-access" => Self::BunkerwebAccess,
+            "bunkerweb-error" => Self::BunkerwebError,
+            "laravel" => Self::Laravel,
+            "auth" => Self::Auth,
+            "syslog" => Self::Syslog,
+            "json" => Self::Json,
+            "raw" => Self::Raw,
+            _ => return Err(UnknownDecoder(name.to_owned())),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [(&str, Decoder, &str, &str); 9] = [
+        ("nginx-access", Decoder::NginxAccess, "nginx", "access"),
+        ("nginx-error", Decoder::NginxError, "nginx", "error"),
+        (
+            "bunkerweb-access",
+            Decoder::BunkerwebAccess,
+            "bunkerweb",
+            "access",
+        ),
+        (
+            "bunkerweb-error",
+            Decoder::BunkerwebError,
+            "bunkerweb",
+            "error",
+        ),
+        ("laravel", Decoder::Laravel, "laravel", "app"),
+        ("auth", Decoder::Auth, "auth", "syslog"),
+        ("syslog", Decoder::Syslog, "raw", "syslog"),
+        ("json", Decoder::Json, "json", "log"),
+        ("raw", Decoder::Raw, "raw", "log"),
+    ];
+
+    #[test]
+    fn names_select_decoders() {
+        for (name, decoder, _, _) in ALL {
+            assert_eq!(name.parse(), Ok(decoder));
+        }
+        for name in ["", "nginx", "Raw", " raw"] {
+            assert_eq!(
+                name.parse::<Decoder>(),
+                Err(UnknownDecoder(name.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_lines_keep_source_and_kind() {
+        for (name, decoder, source, kind) in ALL {
+            let expected = Decoded {
+                event: Event {
+                    source,
+                    kind,
+                    ..Event::default()
+                },
+                // There is nothing to read in a raw line.
+                parsed: decoder == Decoder::Raw,
+            };
+            assert_eq!(decoder.decode("hello world"), expected, "{name}");
+            assert_eq!(decoder.decode(""), expected, "{name}");
+        }
+    }
+}

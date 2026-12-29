@@ -809,6 +809,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gosentra-decode"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde_json",
+ "thiserror",
+ "time",
+]
+
+[[package]]
 name = "gosentra-ingest"
 version = "0.1.0"
 dependencies = [

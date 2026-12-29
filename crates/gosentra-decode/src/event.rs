@@ -1,0 +1,45 @@
+//! What a decoder reads from one log line.
+
+use std::net::IpAddr;
+
+use time::OffsetDateTime;
+
+/// The fields of one log line. What the line does not say, or says in a way
+/// that can be read as more than one thing, stays empty.
+///
+/// Except for `source` and `kind`, the text may have been chosen by whoever
+/// sent the request.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Event {
+    pub source: &'static str,
+    /// Stored as the field `type`.
+    pub kind: &'static str,
+    /// Only set if the line names its time zone.
+    pub time: Option<OffsetDateTime>,
+    /// The address that connected, which can be a proxy.
+    pub peer_ip: Option<IpAddr>,
+    /// `X-Forwarded-For` as sent, if it holds nothing but addresses.
+    pub forwarded_for: Option<String>,
+    pub cf_connecting_ip: Option<String>,
+    pub method: Option<String>,
+    pub url: Option<String>,
+    pub status_code: Option<u16>,
+    pub bytes: Option<u64>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
+    pub host: Option<String>,
+    pub user: Option<String>,
+    pub program: Option<String>,
+    pub level: Option<String>,
+    /// Empty for access logs, whose raw line is the message.
+    pub message: Option<String>,
+}
+
+/// The result of decoding one line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decoded {
+    pub event: Event,
+    /// Whether the line has the shape of the decoder's format. If not, only
+    /// `source` and `kind` are set.
+    pub parsed: bool,
+}
