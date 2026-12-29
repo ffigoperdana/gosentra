@@ -2,7 +2,7 @@
 
 Sumber dokumen ini adalah Lampiran A di `docs/DESIGN.md` (tag `v4.14.12`). Implementasi GoSentra ditulis dari dokumen ini, **bukan** dari kode Wazuh: kode `wazuh/wazuh` dan `wazuh/wazuh-qa` berlisensi GPLv2 dan tidak boleh disalin atau diterjemahkan. Tautan sumber di bawah hanya rujukan asal fakta.
 
-Kolom "Terverifikasi ke agent asli?" berisi hasil uji ke paket `wazuh-agent` 4.14.12-1 (Debian 12) pada 29 Desember 2026, lewat `scripts/e2e.ps1` dan sesi manual dengan container yang sama. "ya, fase 0" berarti teramati langsung; "belum" berarti tidak teramati, bukan berarti salah.
+Kolom "Terverifikasi ke agent asli?" berisi hasil uji ke paket `wazuh-agent` 4.14.12-1 (Debian 12) pada 29 Desember 2026, lewat `scripts/e2e.ps1` dan sesi manual dengan container yang sama. "ya, fase 0" berarti teramati langsung; "ya, fase 1" juga, dengan paket yang sama pada 29–30 Desember 2026; "belum" berarti tidak teramati, bukan berarti salah.
 
 Cakupan: hanya TCP + AES. UDP dan Blowfish tidak dibuat.
 
@@ -61,9 +61,12 @@ Prefix pada baris `masuk` ditulis opsional, tetapi `gosentra` mewajibkannya (kon
 | Turunan key `K` | ya, fase 0 |
 | Susunan `R`, `B`, `P`, dan AES-256-CBC dengan IV statis | ya, fase 0, dua arah |
 | Akhir payload dari agent | ya, fase 0, pada semua pesan yang direkam. Tidak ada NUL. Baris keepalive, termasuk yang terakhir, diakhiri newline; event, pesan rsync, startup, dan shutdown tidak |
-| Agent memeriksa counter pesan dari manager | belum. Counter yang dimulai dari detik unix diterima, juga setelah manager restart |
+| Agent memeriksa counter pesan dari manager | tidak, pada konfigurasi bawaan (`remoted.verify_msg_id=0`; fase 1). Counter yang dimulai dari detik unix diterima, juga setelah manager restart |
+| Agent yang counternya mundur tetap mengirim dengan counter lama itu | ya, fase 1: agent dihentikan paksa, `queue/rids` dikembalikan ke salinan lama, lalu dinyalakan lagi |
 
-Pada semua pesan yang direkam, counter `global` dari agent adalah `0000000000`; `local` naik satu per pesan dan berlanjut saat agent menyambung ulang.
+Counter agent mulai dari `global` 0; `local` naik satu per pesan sampai 9997, lalu `global` naik satu dan `local` mulai lagi dari 1 (fase 1). Keduanya berlanjut saat agent menyambung ulang.
+
+Menurut sumber (dibaca, belum diuji), agent menulis counter itu ke disk tanpa fsync, dan beberapa thread bisa mengirim pesan N+1 sebelum N. Karena itu GoSentra memberi toleransi mundur dan jendela kecil untuk pesan yang tertukar.
 
 Sumber: [src/os_crypto/shared/msgs.c](https://github.com/wazuh/wazuh/blob/v4.14.12/src/os_crypto/shared/msgs.c), [src/os_crypto/shared/keys.c](https://github.com/wazuh/wazuh/blob/v4.14.12/src/os_crypto/shared/keys.c), [src/remoted/secure.c](https://github.com/wazuh/wazuh/blob/v4.14.12/src/remoted/secure.c)
 
@@ -155,6 +158,18 @@ Payload yang bukan control:
 | Envelope `<mq>:<lokasi>:<pesan>` | ya, fase 0 |
 | Escape `\|:` pada lokasi | belum |
 | Nilai `mq` di tabel atas | ya, fase 0, untuk `1`, `8`, `5`, `p`, dan `9`; `d` dan `u` belum teramati |
+| `lokasi` tidak selalu path file: bisa juga perintah seperti `last -n 20`, atau `wazuh-agent` | ya, fase 1 |
+| `multi-line-regex` dengan `match="start" replace="no-replace"` mengirim stack trace sebagai satu event dengan newline-nya | ya, fase 1 |
+| Baris log paling panjang 65.278 byte | ya, fase 1. Baris yang lebih panjang (diuji sampai 200.000 byte) dipotong di 65.278 byte dan sisanya dibuang, tidak dipecah; baris sesudahnya utuh. Agent mencatat `Large message size from file` di `ossec.log` |
+
+`lokasi` untuk file yang dipantau logcollector (fase 1, 30 Desember 2026):
+
+| Keadaan | `lokasi` dan akibatnya |
+|---|---|
+| `<location>` memakai glob, seperti `glob-*.log` | path file yang sebenarnya, bukan polanya |
+| File di-rename lalu dibuat baru dengan nama lama | selalu path di konfigurasi, juga untuk baris yang sesudah rename masih ditulis ke file lama. Tidak ada baris yang hilang |
+| File baru yang cocok dengan glob | baru ditemukan saat pemeriksaan berikutnya, tiap 64 detik (`logcollector.vcheck_files`), dan dibaca mulai dari akhir file. **Baris yang sudah ada di dalamnya tidak pernah dikirim**: dari tiga file yang ditulis satu baris per detik, 12, 5, dan 62 baris pertama hilang |
+| File disalin lalu dikosongkan (`copytruncate`) dan langsung terisi lebih panjang dari semula | diuji sekali: agent tidak melihat bahwa file itu dikosongkan dan melanjutkan dari posisi lama, sehingga awal isi barunya hilang |
 
 Sumber: [src/remoted/secure.c](https://github.com/wazuh/wazuh/blob/v4.14.12/src/remoted/secure.c)
 
@@ -167,13 +182,12 @@ Baseline FIM dan inventory pertama hanya datang lewat protokol ini (`mq` = `5`).
 - Bila tidak sinkron, manager membalas:
 
 ```
-#!-<component> dbsync checksum_fail {"begin","end","id"}
-#!-<component> dbsync no_data {"begin","end","id"}
+#!-<component> dbsync checksum_fail {"begin":"<awal>","end":"<akhir>","id":<id>}
+#!-<component> dbsync no_data {"begin":"<awal>","end":"<akhir>","id":<id>}
 ```
 
+- `begin`, `end`, dan `id` disalin dari pesan agent yang dijawab.
 - `no_data` membuat agent mengirim semua baris di rentang `begin`–`end` sebagai pesan `state`.
-
-`{"begin","end","id"}` menunjukkan nama field objek JSON balasan.
 
 | Fakta | Terverifikasi ke agent asli? |
 |---|---|
@@ -209,8 +223,53 @@ Pencabutan otomatis setelah 600 detik diatur oleh agent.
 | Fakta | Terverifikasi ke agent asli? |
 |---|---|
 | Bentuk JSON `#!-execd` | ya, fase 0 |
+| `#!-execd` dikirim dalam satu baris | ya, fase 0 dan 1: bentuk satu baris diterima. Bentuk berbaris banyak belum diuji |
 | Nama berawalan `!` menjalankan program di `active-response/bin/` tanpa `ar.conf` | ya, fase 0, dengan `!firewall-drop`: aturan `DROP` terpasang di `iptables` |
 | Pemetaan nama perintah lewat `ar.conf` | belum |
 | Agent mencabut sendiri setelah durasi habis | belum |
 
 Sumber: [src/remoted/ar-forward.c](https://github.com/wazuh/wazuh/blob/v4.14.12/src/remoted/ar-forward.c), [src/os_execd/execd.c](https://github.com/wazuh/wazuh/blob/v4.14.12/src/os_execd/execd.c)
+
+## 7. Gangguan koneksi
+
+Diuji dengan agent 4.14.12-1 dan konfigurasi bawaannya pada 29–30 Desember 2026, kecuali yang bertanda "sumber" (dibaca dari kode `v4.14.12`, belum diuji).
+
+| Fakta | Akibat |
+|---|---|
+| Tanpa ack selama 60 detik (`time-reconnect`), agent memutus koneksi (`Server unavailable. Setting lock.`), lalu menyambung lagi sendiri. | Server yang macet lebih dari semenit selalu mendapat koneksi baru di samping koneksi lama. Koneksi lama harus dikuras. |
+| Data yang sudah terkirim ke koneksi lama tidak dikirim ulang. Kode fase 0, yang membuang koneksi lama, kehilangan 419 dari 900 baris saat dibekukan 90 detik. | Menutup koneksi lama tanpa mengurasnya membuang baris. |
+| Agent menutup koneksi lama walau isi buffer kirimnya belum sampai. Kernel agent tetap mengirimkannya, **kecuali server menulis ke koneksi itu**: kernel agent membalas dengan reset dan membuang sisanya. Pada 2 dari 36 pembekuan, ack yang terlambat menghilangkan 257 dan 306 baris. | GoSentra baru menjawab sesudah semua kiriman agent terbaca. |
+| Di Linux, data yang sudah diterima kernel tetap bisa dibaca utuh sesudah peer menutup atau me-reset koneksi, juga sesudah `write` kita gagal (90.000 dari 90.000 byte di tiga skenario). | Kegagalan menulis tidak boleh menghentikan pembacaan. |
+| Sumber: counter keluar ditulis tanpa fsync, dan beberapa thread bisa mengirim pesan N+1 sebelum N. | Lihat bagian 2. |
+
+### Baris yang hilang di sisi agent
+
+Agent bawaan **tidak** menyimpan baris tanpa batas selagi offline. Kesimpulan awal dari uji 29 Desember (800 dari 800 baris sampai sesudah server mati 80 detik, "agent melanjutkan dari posisi file terakhir") hanya berlaku karena jumlah barisnya di bawah batas antrean.
+
+| Keadaan | Yang hilang | Jejaknya |
+|---|---|---|
+| Agent offline, atau server lama tidak membaca | logcollector terus membaca file dan hanya menahan 1024 baris (`logcollector.queue_size`, 128 sampai 220000). Selebihnya dibuang. Server mati 80 detik dengan 50 baris per detik: 3277 dari 4750 baris hilang | `Target 'agent' message queue is full (1024). Log lines may be lost.` di `ossec.log`; jumlahnya di `drops` pada `wazuh-logcollector.state`. GoSentra tidak bisa melihatnya |
+| Agent tidak bisa mengirim selama 30 detik (`agent.send_timeout`) karena server tidak membaca | pesan yang baru terkirim sebagian, dan pesan yang menunggu di belakangnya: 1 sampai 2 baris log tiap kali (13 dari 13 kejadian) | `Partial write to server` di `ossec.log`; di GoSentra `gosentra_events_dropped_total{reason="truncated"}` naik satu; counter pesan melompat 4 |
+| Agent memutus koneksi tepat saat mengirim | satu baris, pada 10 dari 72 pembekuan dengan 20 baris per detik | hanya counter pesan yang melompat satu. `ossec.log` tidak menyebutnya pada tingkat log bawaan, dan GoSentra belum menghitungnya |
+
+Dengan `logcollector.queue_size=100000` di `local_internal_options.conf`, 8 gangguan VictoriaLogs selama 75 detik (50 baris per detik) tidak lagi kehilangan baris karena antrean penuh; yang tersisa hanya 2 baris pada masing-masing dari 3 kejadian `Partial write`.
+
+### Hasil skenario e2e
+
+`scripts/e2e.ps1` dijalankan dua kali berturut-turut pada 30 Desember 2026, dengan konfigurasi bawaan agent:
+
+| Skenario | Hasil di kedua run |
+|---|---|
+| `base` | lulus: 20 dari 20 baris, stack trace Laravel sebagai satu event, `no_data` dijawab dengan baris FIM, `DROP` terpasang di `iptables`, token yang sudah terpakai ditolak dengan `Invalid password` |
+| `freeze` | lulus: 850 dari 850 baris dengan `gosentra` dibekukan 75 detik, dan 300 dari 300 dengan `gosentra` di-restart. Bisa gagal sewaktu-waktu karena baris yang hilang tepat saat agent memutus koneksi (tabel di atas) |
+| `offline` | lulus: `disconnected` 37 detik sesudah agent dibekukan, `active` lagi 9–10 detik sesudah dilanjutkan; agent dengan counter lama tersambung sendiri dan 50 dari 50 baris sesudahnya sampai |
+| `outage` | **gagal**: 3946 dan 3950 dari 4750 baris sampai. Sisanya dibuang agent sesudah antrean 1024 barisnya penuh |
+
+## 8. Fakta di sekitar protokol
+
+Diuji 29 Desember 2026 dengan VictoriaLogs v1.57.0, kecuali yang bertanda "dokumentasi".
+
+| Fakta | Akibat |
+|---|---|
+| VictoriaLogs membalas **200** untuk baris lebih dari 262.144 byte, waktu di luar retensi, dan sebagian baris rusak; **400** bila seluruh isi gagal dibaca. gzip diterima. `_msg` kosong diganti teks peringatan. | Ukuran dan waktu dijaga sebelum dikirim; pesan kosong tidak dikirim. |
+| BunkerWeb 1.6 (dokumentasi): `LOG_FORMAT` bawaan `$host $remote_addr - $request_id $bw_log_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent"`, dan `USE_REAL_IP` bawaannya `no`. | Decoder khusus, dan runbook IP asli di `deploy/bunkerweb/README.md`. |

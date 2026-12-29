@@ -1,14 +1,12 @@
-# A real Wazuh agent against gosentra. Run with scripts/e2e.ps1, which creates
-# the files under .out/. No port is published to the host.
-
-name: gosentra-e2e
+# A real Wazuh agent against gosentra. Run with scripts/e2e.ps1, which starts one
+# project per scenario and creates the files under .out/. The projects run side by
+# side, so nothing here has a fixed name or a port on the host.
 
 services:
   gosentra:
     image: gosentra:dev
     mem_limit: 256m
-    # Not needed to start, but `down` then stops gosentra first, which still has
-    # lines to store.
+    # Starts without it. This is for `up -d gosentra`, which is to start both.
     depends_on: [victoria-logs]
     command:
       - serve
@@ -18,9 +16,13 @@ services:
       - --victoria-logs-url=http://victoria-logs:9428
       - --probe-rsync-no-data
       - --dump-frames-dir=/out/frames
+    # Set by some scenarios.
+    environment:
+      - GOSENTRA_AGENT_IDLE_TIMEOUT
+      - GOSENTRA_EVENT_QUEUE_BYTES
     volumes:
-      - ./.out/master.key:/run/master.key:ro
-      - ./.out:/out
+      - ./.out/${E2E_SCENARIO:?run scripts/e2e.ps1}/master.key:/run/master.key:ro
+      - ./.out/${E2E_SCENARIO}:/out
       # A volume, because SQLite shares memory between processes through a file
       # next to the database, which a directory of a Windows host may not support.
       - data:/data
@@ -40,23 +42,31 @@ services:
 
   agent:
     build: ./agent
+    image: gosentra-e2e-agent
     hostname: e2e-agent
     cap_add: [NET_ADMIN]
     depends_on: [gosentra]
     volumes:
-      - ./.out/enroll.token:/run/enroll.token:ro
+      - ./.out/${E2E_SCENARIO}/enroll.token:/run/enroll.token:ro
       - testlogs:/var/log/test
       - ossec-logs:/var/ossec/logs
+      - rids:/var/ossec/queue/rids
 
   runner:
     build: ./runner
+    image: gosentra-e2e-runner
+    command: ["/e2e/${E2E_SCENARIO}.sh"]
     depends_on: [gosentra, agent]
     volumes:
+      - ./.out/${E2E_SCENARIO}:/out
       - testlogs:/var/log/test
       - ossec-logs:/ossec-logs:ro
+      # The message counters of the agent.
+      - rids:/rids
 
 volumes:
   data:
   vlogs:
   testlogs:
   ossec-logs:
+  rids:

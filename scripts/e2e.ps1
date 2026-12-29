@@ -1,105 +1,137 @@
-# Runs the end-to-end test of tests/e2e against a real Wazuh agent. Exits 0 only
-# if all four checks passed and the agent blocks the test address. Results are in
-# tests/e2e/.out/.
+# Runs the end-to-end scenarios of tests/e2e against a real Wazuh agent, all at
+# the same time, each in a compose project of its own. Exits 0 only if all pass.
+# What a scenario leaves behind is in tests/e2e/.out/<scenario>/.
 #
 # docker writes its progress to stderr, so only $LASTEXITCODE tells whether a
 # command failed.
+param(
+    [ValidateSet('base', 'outage', 'freeze', 'offline')]
+    [string[]]$Scenario = @('base', 'outage', 'freeze', 'offline')
+)
 
 $root = Split-Path -Parent $PSScriptRoot
-$out = Join-Path $root 'tests\e2e\.out'
-# -p, because COMPOSE_PROJECT_NAME would override the name in the file and point
-# `down -v` at another project.
-$compose = 'compose', '-p', 'gosentra-e2e', '-f', (Join-Path $root 'tests\e2e\compose.yml')
-# Blocks the address that check 4 in tests/e2e/runner/run.sh sends to the agent.
-$blockRule = '-s 203.0.113.7/32 -j DROP'
+$composeFile = Join-Path $root 'tests\e2e\compose.yml'
 
 function Assert-LastExitCode([string]$Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step failed with exit code $LASTEXITCODE" }
 }
 
-# Runs one command that saves evidence. A failure is only reported, so that it
-# cannot hide the verdict of the run.
-function Save-Log([string]$Name, [scriptblock]$Save) {
-    try {
-        & $Save
-        if ($LASTEXITCODE -ne 0) { Write-Host "e2e: saving $Name failed with exit code $LASTEXITCODE" }
+# Removes all that a scenario has in docker. Nothing in there is worth waiting
+# for, the logs are saved before.
+function Remove-Project([string]$Name) {
+    $env:E2E_SCENARIO = $Name
+    docker compose -p "gosentra-e2e-$Name" -f $composeFile down -v -t 0
+}
+
+# Runs one scenario in a job, which fails if the scenario does. A job is a process
+# of its own, so its environment is as well.
+$runScenario = {
+    param([string]$Name, [string]$Root, [string]$ComposeFile)
+
+    $out = Join-Path $Root "tests\e2e\.out\$Name"
+    $steps = Join-Path $out 'steps'
+    # -p, because COMPOSE_PROJECT_NAME would override the project.
+    $compose = 'compose', '-p', "gosentra-e2e-$Name", '-f', $ComposeFile
+    $env:E2E_SCENARIO = $Name
+    $env:GOSENTRA_EVENT_QUEUE_BYTES = if ($Name -eq 'outage') { '131072' }
+    $env:GOSENTRA_AGENT_IDLE_TIMEOUT = if ($Name -eq 'offline') { '30' }
+
+    # Returns what docker prints on either stream. PowerShell makes error records
+    # of the lines on stderr; "$_" is their text.
+    function Invoke-Docker {
+        $output = docker @args 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -ne 0) {
+            throw "docker $args failed with exit code ${LASTEXITCODE}:`n$($output -join "`n")"
+        }
+        $output
     }
-    catch { Write-Host "e2e: saving $Name failed: $_" }
+
+    # Runs the docker commands that the runner asks for, see `host` in
+    # tests/e2e/runner/lib.sh.
+    function Invoke-Request {
+        foreach ($request in @(Get-ChildItem $steps -Filter '*.ask' -ErrorAction SilentlyContinue)) {
+            $step = Join-Path $steps $request.BaseName
+            $arguments = @(Get-Content $request.FullName -ErrorAction Stop)
+            Move-Item $request.FullName "$step.args" -ErrorAction Stop
+            $output = @(docker @compose @arguments 2>&1 | ForEach-Object { "$_`n" })
+            $exitCode = $LASTEXITCODE
+            [IO.File]::WriteAllText("$step.out", -join $output)
+            [IO.File]::WriteAllText("$step.tmp", "$exitCode")
+            Move-Item "$step.tmp" "$step.done" -ErrorAction Stop
+        }
+    }
+
+    try {
+        $bytes = New-Object byte[] 32
+        [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $masterKey = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+        [IO.File]::WriteAllText((Join-Path $out 'master.key'), "$masterKey`n")
+
+        Invoke-Docker @compose up -d gosentra | Out-Null
+        # A second process next to the running server, as for an operator. The
+        # token is the only such line, the others are notes.
+        $token = @(Invoke-Docker @compose run --rm -T gosentra token create --data-dir=/data) -cmatch '^[A-Za-z0-9]{32}$'
+        if ($token.Count -ne 1) { throw 'gosentra token create did not print a token' }
+        [IO.File]::WriteAllText((Join-Path $out 'enroll.token'), "$token`n")
+        Invoke-Docker @compose up -d | Out-Null
+
+        $runner = Invoke-Docker @compose ps -a -q runner
+        do {
+            Start-Sleep -Milliseconds 200
+            Invoke-Request
+            $state = "$(Invoke-Docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' $runner)"
+        } while ($state -match '^running ')
+        if ($state -ne 'exited 0') { throw "the runner ended as '$state'" }
+    }
+    finally {
+        # Also after a failure, because the containers are removed next.
+        docker @compose logs --no-color 2>&1 | ForEach-Object { "$_" } |
+            Out-File (Join-Path $out 'compose.log') -Encoding utf8
+        docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log') 2>&1 | Out-Null
+        docker @compose logs --no-color --no-log-prefix runner 2>&1 | ForEach-Object { "$_" }
+    }
 }
 
 $code = 1
+$jobs = @()
 try {
-    # Containers left by an interrupted run would still use the files in .out.
-    docker @compose down -v
-    Assert-LastExitCode 'docker compose down'
-    if (Test-Path $out) { Remove-Item $out -Recurse -Force -ErrorAction Stop }
-    New-Item -ItemType Directory $out -ErrorAction Stop | Out-Null
-    $bytes = New-Object byte[] 32
-    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $masterKey = -join ($bytes | ForEach-Object { $_.ToString('x2') })
-    [IO.File]::WriteAllText((Join-Path $out 'master.key'), "$masterKey`n")
+    foreach ($name in $Scenario) {
+        # Containers left by an interrupted run would still use the files in .out.
+        Remove-Project $name
+        Assert-LastExitCode 'docker compose down'
+        $out = Join-Path $root "tests\e2e\.out\$name"
+        if (Test-Path $out) { Remove-Item $out -Recurse -Force -ErrorAction Stop }
+        New-Item -ItemType Directory $out -ErrorAction Stop | Out-Null
+    }
 
     docker build -t gosentra:dev $root
     Assert-LastExitCode 'docker build'
-    docker @compose up -d gosentra
-    Assert-LastExitCode 'starting gosentra'
-    # A second process next to the running server, as for an operator. Without -T
-    # the notes on stderr would end up in the output as well.
-    $token = docker @compose run --rm -T gosentra token create --data-dir=/data
-    Assert-LastExitCode 'gosentra token create'
-    if ("$token" -cnotmatch '^[A-Za-z0-9]{32}$') { throw 'gosentra token create did not print a token alone' }
-    [IO.File]::WriteAllText((Join-Path $out 'enroll.token'), "$token`n")
-    docker @compose up --build -d
-    Assert-LastExitCode 'docker compose up'
+    docker compose -p gosentra-e2e -f $composeFile build
+    Assert-LastExitCode 'docker compose build'
 
-    $runner = docker @compose ps -a -q runner
-    $gosentra = docker @compose ps -a -q gosentra
-    while ((docker inspect -f '{{.State.Running}}' $runner) -eq 'true') {
-        $usage = docker stats --no-stream --format '{{.MemUsage}} {{.CPUPerc}}' $gosentra
-        "$(Get-Date -Format s) $usage" | Out-File (Join-Path $out 'gosentra-mem.txt') -Append -Encoding ascii
-        # `docker stats` itself takes about two seconds.
-        Start-Sleep -Seconds 3
+    $jobs = @($Scenario | ForEach-Object {
+            Start-Job -Name $_ -ScriptBlock $runScenario -ArgumentList $_, $root, $composeFile
+        })
+    $failed = @()
+    foreach ($job in $jobs) {
+        Wait-Job $job | Out-Null
+        Write-Host "`n=== $($job.Name)"
+        Receive-Job $job -ErrorAction Continue
+        if ($job.State -ne 'Completed') { $failed += $job.Name }
+        $took = $job.PSEndTime - $job.PSBeginTime
+        Write-Host ('=== {0}: {1} after {2:N0}s' -f $job.Name, $job.State, $took.TotalSeconds)
     }
-
-    # Saved before the runner is judged: `down -v` below destroys the evidence of
-    # a failed run.
-    docker @compose logs --no-log-prefix runner
-    Save-Log 'compose.log' {
-        # gosentra logs to stderr, and so does `docker compose logs` with its
-        # lines. PowerShell makes error records of them; "$_" is their text.
-        docker @compose logs --no-color 2>&1 | ForEach-Object { "$_" } |
-            Out-File (Join-Path $out 'compose.log') -Encoding utf8
-    }
-    Save-Log 'ossec.log' {
-        docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log')
-    }
-
-    # The loop also ends if `docker inspect` fails, and the exit code of a
-    # container that is still running reads as 0.
-    $state = docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' $runner
-    if ("$state" -match '^exited (\d+)$') { $runnerCode = [int]$Matches[1] }
-    else { throw "the runner has not finished, its state is '$state'" }
-
-    # firewall-drop logs the address before it calls iptables, so check 4 passes
-    # even if the block fails.
-    $attempts = if ($runnerCode -eq 0) { 5 } else { 1 }
-    do {
-        $rules = @(docker @compose exec -T agent iptables -S INPUT)
-        $blocked = ($rules -join "`n").Contains($blockRule)
-        $attempts--
-        if (-not $blocked -and $attempts -gt 0) { Start-Sleep -Seconds 2 }
-    } until ($blocked -or $attempts -eq 0)
-    $rules | Out-File (Join-Path $out 'iptables.txt') -Encoding ascii
-    $rules
-    if ($runnerCode -eq 0 -and -not $blocked) {
-        throw "all four checks passed, but the agent has no iptables rule '$blockRule'"
-    }
-    $code = $runnerCode
+    if ($failed) { throw "failed: $($failed -join ', ')" }
+    Write-Host "`ne2e: all passed: $($Scenario -join ', ')"
+    $code = 0
 }
 catch {
-    Write-Host "e2e: $_"
+    Write-Host "`ne2e: $_"
 }
 finally {
-    docker @compose down -v
+    # Still running only if this script was interrupted.
+    $jobs | Remove-Job -Force
+    foreach ($name in $Scenario) { Remove-Project $name }
+    Remove-Item Env:E2E_SCENARIO
 }
 exit $code
