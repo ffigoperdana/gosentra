@@ -1,7 +1,10 @@
-//! Turns log lines into structured fields: pure text handling, no I/O.
+//! Turns log lines into structured fields. Apart from reading the GeoIP
+//! databases this is pure computation.
 
 mod bunkerweb;
+mod client_ip;
 mod event;
+mod geoip;
 mod http;
 mod json;
 mod laravel;
@@ -13,7 +16,9 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+pub use client_ip::{ClientIp, TrustedProxies};
 pub use event::{Decoded, Event};
+pub use geoip::{Geo, GeoIp, GeoIpError};
 pub use source::SourceMap;
 
 /// How to read the lines of a log file.
