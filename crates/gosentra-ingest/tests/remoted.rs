@@ -93,6 +93,12 @@ impl Server {
         }
     }
 
+    async fn assert_no_event_for_a_while(&mut self) {
+        if let Ok(event) = timeout(QUIET, self.events.recv()).await {
+            panic!("unexpected event: {event:?}");
+        }
+    }
+
     /// Cancels the server and requires `run` to return promptly.
     async fn stop(&mut self) {
         self.shutdown.cancel();
@@ -291,9 +297,7 @@ async fn replaced_session_does_not_emit_disconnected() {
 
     assert_eq!(server.next_event().await, connected(&first));
     assert_eq!(server.next_event().await, connected(&second));
-    if let Ok(event) = timeout(QUIET, server.events.recv()).await {
-        panic!("unexpected event: {event:?}");
-    }
+    server.assert_no_event_for_a_while().await;
     assert_eq!(server.handle.connected(), ["001"]);
 }
 
@@ -397,7 +401,41 @@ async fn replacing_an_agent_closes_a_connection_waiting_to_register() {
     server.directory.enroll("web02").await;
     assert_eq!(waiting.recv().await, None);
     assert_eq!(server.next_event().await, connected(&first));
-    server.assert_no_event();
+    // It never was connected, so it is not reported as disconnected either.
+    server.assert_no_event_for_a_while().await;
+}
+
+/// The older session has left its place to the connection that now gives up.
+#[tokio::test]
+async fn replacing_an_agent_during_its_reconnect_reports_it_disconnected() {
+    let mut server = start_with(|cfg| cfg.event_buffer = 1).await;
+    // Its `Connected` fills the channel, so the reconnect has to wait.
+    let mut first = server.start_agent().await;
+    let mut second = server.connect().await;
+    second.send(STARTUP).await;
+    assert_eq!(first.recv().await, None);
+    assert_silent(&mut second).await;
+
+    server.directory.enroll("web01").await;
+    // Closes at once, although the channel is still full.
+    assert_eq!(second.recv().await, None);
+    assert_eq!(server.next_event().await, connected(&first));
+    assert_eq!(server.next_event().await, disconnected());
+    assert!(server.handle.connected().is_empty());
+    server.assert_no_event_for_a_while().await;
+}
+
+#[tokio::test]
+async fn reconnect_without_event_receiver_leaves_no_session() {
+    let mut server = start().await;
+    let mut first = server.start_agent().await;
+    server.events.close();
+
+    let mut second = server.connect().await;
+    second.send(STARTUP).await;
+    assert_eq!(first.recv().await, None);
+    assert_eq!(second.recv().await, None);
+    assert!(server.handle.connected().is_empty());
 }
 
 #[tokio::test]

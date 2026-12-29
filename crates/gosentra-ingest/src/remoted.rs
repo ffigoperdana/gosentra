@@ -359,6 +359,9 @@ impl Service {
             superseded: CancellationToken::new(),
         };
         if !self.register(agent_id, &session, peer, shutdown).await {
+            // Dropped first for the same reason as below.
+            drop((frames, writer, queue));
+            self.unregister(agent_id, &session, shutdown).await;
             return Ok(());
         }
         let writer = run_writer(writer, queue, agent.clone(), session.close.clone());
@@ -449,7 +452,8 @@ impl Service {
 
     /// Makes `session` the agent's current one, closing any older one. Returns
     /// `false` if a newer connection takes over first, the agent is revoked or
-    /// the server is stopping.
+    /// the server is stopping. Either way [`Service::unregister`] must follow:
+    /// a closed older session leaves its entry to this one.
     ///
     /// Here and in [`Service::unregister`], room in the event channel is
     /// reserved first. The registry change and the event are then one step
@@ -488,6 +492,9 @@ impl Service {
         }
         sessions.waiting.remove(agent_id);
         let Some(Ok(room)) = room else {
+            if let Some(older) = sessions.current.get_mut(agent_id) {
+                *older = session.clone();
+            }
             return false;
         };
         sessions
@@ -736,8 +743,26 @@ mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
+    use tempfile::TempDir;
+
     use super::*;
     use crate::directory::tests::directory;
+
+    const ID: &str = "001";
+
+    /// A service with room for one event. The `TempDir` must outlive it.
+    async fn service() -> (TempDir, Service, mpsc::Receiver<IngestEvent>) {
+        let (dir, _store, agents) = directory().await;
+        let (events, receiver) = mpsc::channel(1);
+        let service = Service {
+            agents: Arc::new(agents),
+            registry: Arc::default(),
+            events,
+            probe_rsync_no_data: false,
+            dump: None,
+        };
+        (dir, service, receiver)
+    }
 
     fn session() -> Session {
         Session {
@@ -747,29 +772,27 @@ mod tests {
         }
     }
 
+    fn peer(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn connected(port: u16) -> IngestEvent {
+        IngestEvent::Connected {
+            agent_id: ID.to_owned(),
+            peer: peer(port),
+        }
+    }
+
     /// Polls by hand to replace a session after it got room in the event
     /// channel, but before it could use that room.
     #[tokio::test]
     async fn replaced_waiting_session_emits_nothing() {
-        let (_dir, _store, agents) = directory().await;
-        let (events, mut receiver) = mpsc::channel(1);
-        let service = Service {
-            agents: Arc::new(agents),
-            registry: Arc::default(),
-            events,
-            probe_rsync_no_data: false,
-            dump: None,
-        };
-        let peer = |port| SocketAddr::from(([127, 0, 0, 1], port));
-        let connected = |port| IngestEvent::Connected {
-            agent_id: "001".to_owned(),
-            peer: peer(port),
-        };
+        let (_dir, service, mut receiver) = service().await;
         let (first, second, third) = (session(), session(), session());
         let shutdown = CancellationToken::new();
-        let mut first = pin!(service.register("001", &first, peer(1), &shutdown));
-        let mut second = pin!(service.register("001", &second, peer(2), &shutdown));
-        let mut third = pin!(service.register("001", &third, peer(3), &shutdown));
+        let mut first = pin!(service.register(ID, &first, peer(1), &shutdown));
+        let mut second = pin!(service.register(ID, &second, peer(2), &shutdown));
+        let mut third = pin!(service.register(ID, &third, peer(3), &shutdown));
         let mut cx = Context::from_waker(Waker::noop());
 
         assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(true));
@@ -783,5 +806,41 @@ mod tests {
         assert_eq!(receiver.try_recv(), Ok(connected(3)));
         assert!(receiver.try_recv().is_err());
         assert!(service.registry.lock().waiting.is_empty());
+    }
+
+    /// The agent is revoked while its second session waits to register. The
+    /// third one was authenticated before that, but comes to register later.
+    #[tokio::test]
+    async fn disconnect_is_reported_once_after_several_revoked_sessions() {
+        let (_dir, service, mut receiver) = service().await;
+        let (first, second, third) = (session(), session(), session());
+        let shutdown = CancellationToken::new();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(service.register(ID, &first, peer(1), &shutdown).await);
+        let mut register = pin!(service.register(ID, &second, peer(2), &shutdown));
+        assert_eq!(register.as_mut().poll(&mut cx), Poll::Pending);
+        let mut first_end = pin!(service.unregister(ID, &first, &shutdown));
+        assert_eq!(first_end.as_mut().poll(&mut cx), Poll::Ready(()));
+
+        second.close.cancel();
+        third.close.cancel();
+        assert_eq!(register.as_mut().poll(&mut cx), Poll::Ready(false));
+        let mut second_end = pin!(service.unregister(ID, &second, &shutdown));
+        assert_eq!(second_end.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(!service.register(ID, &third, peer(3), &shutdown).await);
+        assert_eq!(second_end.as_mut().poll(&mut cx), Poll::Ready(()));
+        let mut third_end = pin!(service.unregister(ID, &third, &shutdown));
+        assert_eq!(third_end.as_mut().poll(&mut cx), Poll::Pending);
+
+        assert_eq!(receiver.try_recv(), Ok(connected(1)));
+        assert_eq!(third_end.as_mut().poll(&mut cx), Poll::Ready(()));
+        let disconnected = IngestEvent::Disconnected {
+            agent_id: ID.to_owned(),
+        };
+        assert_eq!(receiver.try_recv(), Ok(disconnected));
+        assert!(receiver.try_recv().is_err());
+        let sessions = service.registry.lock();
+        assert!(sessions.current.is_empty() && sessions.waiting.is_empty());
     }
 }
