@@ -6,11 +6,14 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
-use common::{FakeAgent, TestDirectory};
+use common::{AgentCounters, FakeAgent, TestDirectory};
 use gosentra_ingest::{IngestEvent, Remoted, RemotedConfig, RemotedHandle, SendError};
 use gosentra_proto::frame::write_frame;
 use gosentra_proto::keys::AgentKey;
 use gosentra_proto::secure::{MAX_PAYLOAD, encode};
+use metrics::{Key, Label};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+use metrics_util::{CompositeKey, MetricKind};
 use rand::Rng;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
@@ -32,6 +35,8 @@ struct Server {
     addr: SocketAddr,
     /// The key of `web01`, id `001`.
     key: AgentKey,
+    /// The counters of `web01`, which continue on each connection.
+    counters: AgentCounters,
     directory: TestDirectory,
     handle: RemotedHandle,
     events: Receiver<IngestEvent>,
@@ -46,6 +51,15 @@ async fn start() -> Server {
 async fn start_with(adjust: impl FnOnce(&mut RemotedConfig)) -> Server {
     let directory = TestDirectory::new().await;
     let key = directory.enroll("web01").await;
+    serve(directory, key, AgentCounters::new(), adjust).await
+}
+
+async fn serve(
+    directory: TestDirectory,
+    key: AgentKey,
+    counters: AgentCounters,
+    adjust: impl FnOnce(&mut RemotedConfig),
+) -> Server {
     let mut cfg = RemotedConfig {
         addr: "127.0.0.1:0".parse().unwrap(),
         probe_rsync_no_data: false,
@@ -58,6 +72,7 @@ async fn start_with(adjust: impl FnOnce(&mut RemotedConfig)) -> Server {
     Server {
         addr: remoted.local_addr(),
         key,
+        counters,
         directory,
         handle: remoted.handle(),
         events,
@@ -69,7 +84,7 @@ async fn start_with(adjust: impl FnOnce(&mut RemotedConfig)) -> Server {
 impl Server {
     /// Connects as `web01` without sending anything.
     async fn connect(&self) -> FakeAgent {
-        FakeAgent::connect(self.addr, self.key.clone()).await
+        FakeAgent::connect(self.addr, self.key.clone(), self.counters.clone()).await
     }
 
     /// Connects as `web01` and waits for the startup ack.
@@ -78,6 +93,32 @@ impl Server {
         agent.send(STARTUP).await;
         assert_eq!(agent.recv().await.as_deref(), Some(ACK));
         agent
+    }
+
+    /// Closes the connection of `agent`, the only one, and waits until the
+    /// server has noticed.
+    async fn go_offline(&mut self, agent: FakeAgent) {
+        drop(agent);
+        while self.next_event().await != disconnected() {}
+    }
+
+    /// Requires that `web01` is turned away without a reply.
+    async fn assert_refused(&self) {
+        let mut agent = self.connect().await;
+        agent.send(STARTUP).await;
+        assert_eq!(agent.recv_raw().await, None);
+    }
+
+    /// Stops the server and starts another one on the same database file.
+    async fn restart(mut self) -> Server {
+        self.stop().await;
+        serve(
+            self.directory.reopen().await,
+            self.key,
+            self.counters,
+            |_| {},
+        )
+        .await
     }
 
     async fn next_event(&mut self) -> IngestEvent {
@@ -223,7 +264,7 @@ async fn unknown_agent_is_disconnected() {
         id: "999".to_owned(),
         ..server.key.clone()
     };
-    let mut agent = FakeAgent::connect(server.addr, key).await;
+    let mut agent = FakeAgent::connect(server.addr, key, AgentCounters::new()).await;
     agent.send(STARTUP).await;
     assert_eq!(agent.recv().await, None);
     server.assert_no_event();
@@ -236,7 +277,7 @@ async fn wrong_key_is_disconnected() {
         raw_key: "0".repeat(64),
         ..server.key.clone()
     };
-    let mut agent = FakeAgent::connect(server.addr, key).await;
+    let mut agent = FakeAgent::connect(server.addr, key, AgentCounters::new()).await;
     agent.send(STARTUP).await;
     assert_eq!(agent.recv().await, None);
     server.assert_no_event();
@@ -351,7 +392,7 @@ async fn reconnects_never_leave_a_live_agent_offline() {
 async fn second_agent_id_closes_the_connection() {
     let mut server = start().await;
     let other_key = server.directory.enroll("web02").await;
-    let mut other = FakeAgent::connect(server.addr, other_key).await;
+    let mut other = FakeAgent::connect(server.addr, other_key, AgentCounters::new()).await;
     let mut agent = server.start_agent().await;
 
     let foreign = other.seal(LOG);
@@ -382,7 +423,7 @@ async fn replacing_an_agent_ends_its_session() {
     assert_eq!(old.recv().await, None);
     server.assert_no_event();
 
-    let mut new = FakeAgent::connect(server.addr, new_key).await;
+    let mut new = FakeAgent::connect(server.addr, new_key, AgentCounters::new()).await;
     new.send(STARTUP).await;
     assert_eq!(new.recv().await.as_deref(), Some(ACK));
     assert_eq!(server.handle.connected(), ["002"]);
@@ -394,7 +435,7 @@ async fn replacing_an_agent_closes_a_connection_waiting_to_register() {
     // Its `Connected` fills the channel, so no later connection can register.
     let first = server.start_agent().await;
     let key = server.directory.enroll("web02").await;
-    let mut waiting = FakeAgent::connect(server.addr, key).await;
+    let mut waiting = FakeAgent::connect(server.addr, key, AgentCounters::new()).await;
     waiting.send(STARTUP).await;
     assert_silent(&mut waiting).await;
 
@@ -483,6 +524,201 @@ async fn send_delivers_and_counters_increase() {
     assert!((second.global, second.local) > (first.global, first.local));
     // The counter starts at the current time, so it keeps rising across sessions.
     assert!(u64::from(first.global) >= started);
+}
+
+#[tokio::test]
+async fn replies_never_reuse_a_counter() {
+    let mut server = start().await;
+    let mut used = Vec::new();
+    // Three sessions within about a second, the last one after a restart.
+    for session in 0..3 {
+        if session == 2 {
+            server = server.restart().await;
+        }
+        let mut agent = server.connect().await;
+        for _ in 0..2 {
+            agent.send(STARTUP).await;
+            let reply = agent.recv_decoded().await.unwrap();
+            used.push((reply.global, reply.local));
+        }
+    }
+    assert!(used.is_sorted_by(|a, b| a < b), "{used:?}");
+}
+
+#[tokio::test]
+async fn store_failure_closes_only_the_connection_it_hits() {
+    let server = start().await;
+    let mut bystander = server.connect().await;
+    assert_next_reply_is_pong(&mut bystander).await;
+    server.directory.store.close().await;
+
+    // Its ack needs a counter from the store.
+    server.assert_refused().await;
+    assert_next_reply_is_pong(&mut bystander).await;
+}
+
+/// How often `gosentra_messages_refused_total{reason="replayed"}` was raised.
+fn replayed_messages(recorder: &DebuggingRecorder) -> u64 {
+    let name = "gosentra_messages_refused_total";
+    let labels = vec![Label::new("reason", "replayed")];
+    let key = CompositeKey::new(MetricKind::Counter, Key::from_parts(name, labels));
+    let metrics = recorder.snapshotter().snapshot().into_vec();
+    let value = metrics.into_iter().find(|(found, ..)| *found == key);
+    match value {
+        Some((.., DebugValue::Counter(count))) => count,
+        _ => 0,
+    }
+}
+
+#[tokio::test]
+async fn replayed_startup_does_not_displace_a_live_agent() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start().await;
+    let mut agent = server.connect().await;
+    let startup = agent.seal(STARTUP);
+    agent.send_raw_frame(&startup).await;
+    assert_eq!(agent.recv().await.as_deref(), Some(ACK));
+
+    let mut replay = server.connect().await;
+    replay.send_raw_frame(&startup).await;
+    assert_eq!(replay.recv_raw().await, None);
+    assert_eq!(replayed_messages(&recorder), 1);
+
+    assert_next_reply_is_pong(&mut agent).await;
+    assert_eq!(server.next_event().await, connected(&agent));
+    server.assert_no_event();
+}
+
+#[tokio::test]
+async fn replayed_startup_does_not_displace_a_waiting_agent() {
+    let mut server = start_with(|cfg| cfg.event_buffer = 1).await;
+    // Its `Connected` fills the channel, so no later connection can register.
+    let other_key = server.directory.enroll("web02").await;
+    let mut other = FakeAgent::connect(server.addr, other_key, AgentCounters::new()).await;
+    other.send(STARTUP).await;
+    assert_eq!(other.recv().await.as_deref(), Some(ACK));
+    let mut waiting = server.connect().await;
+    let startup = waiting.seal(STARTUP);
+    waiting.send_raw_frame(&startup).await;
+    assert_silent(&mut waiting).await;
+
+    let mut replay = server.connect().await;
+    replay.send_raw_frame(&startup).await;
+    assert_eq!(replay.recv_raw().await, None);
+
+    server.next_event().await;
+    assert_eq!(waiting.recv().await.as_deref(), Some(ACK));
+    assert_eq!(server.next_event().await, connected(&waiting));
+}
+
+#[tokio::test]
+async fn replayed_message_in_a_session_is_dropped() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start().await;
+    let mut agent = server.start_agent().await;
+    let log = agent.seal(LOG);
+    agent.send_raw_frame(&log).await;
+    agent.send_raw_frame(&log).await;
+
+    assert_next_reply_is_pong(&mut agent).await;
+    assert_eq!(server.next_event().await, connected(&agent));
+    assert_eq!(
+        server.next_event().await,
+        log_event("/var/log/test/access.log", b"hello")
+    );
+    server.assert_no_event();
+    assert_eq!(replayed_messages(&recorder), 1);
+}
+
+/// The threads of an agent may send their messages in another order than the
+/// one in which they were numbered.
+#[tokio::test]
+async fn swapped_messages_are_both_accepted() {
+    let mut server = start().await;
+    let mut agent = server.start_agent().await;
+    let first = agent.seal(b"1:/a:first");
+    let second = agent.seal(b"1:/a:second");
+    agent.send_raw_frame(&second).await;
+    agent.send_raw_frame(&first).await;
+
+    assert_eq!(server.next_event().await, connected(&agent));
+    assert_eq!(server.next_event().await, log_event("/a", b"second"));
+    assert_eq!(server.next_event().await, log_event("/a", b"first"));
+}
+
+#[tokio::test]
+async fn agent_with_rolled_back_counter_reconnects() {
+    let mut server = start().await;
+    server.counters.set(0, 1000);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+
+    server.counters.set(0, 500);
+    let mut agent = server.start_agent().await;
+    // The session goes on from there.
+    agent.send(LOG).await;
+    assert_eq!(server.next_event().await, connected(&agent));
+    assert_eq!(
+        server.next_event().await,
+        log_event("/var/log/test/access.log", b"hello")
+    );
+}
+
+#[tokio::test]
+async fn far_rolled_back_counter_needs_a_reset() {
+    let mut server = start().await;
+    let store = server.directory.store.clone();
+    server.counters.set(5, 0);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+
+    // 50 000 messages back, as after restoring an old copy of the machine.
+    server.counters.set(0, 0);
+    server.assert_refused().await;
+    assert!(store.request_counter_reset("web01").await.unwrap());
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+
+    // The reset was good for one time.
+    server.counters.set(5, 100);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+    server.counters.set(0, 100);
+    server.assert_refused().await;
+}
+
+#[tokio::test]
+async fn saved_counters_are_checked_after_a_restart() {
+    let mut server = start().await;
+    server.counters.set(5, 0);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+    server.directory.agents.save_counters().await.unwrap();
+
+    let server = server.restart().await;
+    server.counters.set(0, 0);
+    server.assert_refused().await;
+    server.counters.set(5, 1);
+    server.start_agent().await;
+}
+
+/// `restart` saves nothing, like a crash.
+#[tokio::test]
+async fn granted_counter_reset_survives_a_crash() {
+    let mut server = start().await;
+    server.counters.set(5, 0);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+    server.directory.agents.save_counters().await.unwrap();
+
+    server.counters.set(0, 0);
+    let store = &server.directory.store;
+    assert!(store.request_counter_reset("web01").await.unwrap());
+    server.start_agent().await;
+    let server = server.restart().await;
+    server.start_agent().await;
 }
 
 #[tokio::test]
@@ -615,7 +851,7 @@ async fn undecodable_messages_are_not_dumped() {
         raw_key: "0".repeat(64),
         ..server.key.clone()
     };
-    let mut agent = FakeAgent::connect(server.addr, key).await;
+    let mut agent = FakeAgent::connect(server.addr, key, AgentCounters::new()).await;
     agent.send(STARTUP).await;
     assert_eq!(agent.recv().await, None);
     assert!(file_names(dir.path()).is_empty());

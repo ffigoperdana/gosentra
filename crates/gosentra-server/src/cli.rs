@@ -47,6 +47,11 @@ pub enum TokenCommand {
 pub enum AgentCommand {
     /// Print id, name and enrollment time of each agent.
     List(DataDir),
+    /// Let an agent connect again after it was restored from an old copy.
+    ///
+    /// The server takes an old message counter for a replayed message, and
+    /// refuses it. After this command it accepts one from the agent, once.
+    ResetCounter(ResetCounterArgs),
 }
 
 #[derive(Args)]
@@ -115,6 +120,15 @@ pub struct TokenCreateArgs {
     ttl_minutes: u64,
 }
 
+#[derive(Args)]
+pub struct ResetCounterArgs {
+    #[command(flatten)]
+    data: DataDir,
+
+    /// Name of the agent.
+    name: String,
+}
+
 impl DataDir {
     pub fn database(&self) -> PathBuf {
         self.data_dir.join("gosentra.db")
@@ -132,6 +146,14 @@ impl DataDir {
             .await
             .map_err(|err| format!("opening {}: {err}", database.display()))?;
         Ok(store)
+    }
+
+    /// Like [`DataDir::open_store`], but fails if there is no database, which
+    /// shows that the data directory is mistyped.
+    async fn open_existing_store(&self) -> Result<Store, Box<dyn Error>> {
+        let database = self.database();
+        fs::metadata(&database).map_err(|err| format!("opening {}: {err}", database.display()))?;
+        self.open_store().await
     }
 }
 
@@ -161,7 +183,7 @@ pub async fn create_token(args: TokenCreateArgs) -> Result<(), Box<dyn Error>> {
 }
 
 pub async fn list_agents(data: DataDir) -> Result<(), Box<dyn Error>> {
-    let store = data.open_store().await?;
+    let store = data.open_existing_store().await?;
     let listed = store.list_agents().await;
     store.close().await;
     let agents = listed?;
@@ -178,6 +200,21 @@ pub async fn list_agents(data: DataDir) -> Result<(), Box<dyn Error>> {
             agent.id, agent.name
         )?;
     }
+    Ok(())
+}
+
+pub async fn reset_counter(args: ResetCounterArgs) -> Result<(), Box<dyn Error>> {
+    let ResetCounterArgs { data, name } = args;
+    let store = data.open_existing_store().await?;
+    let requested = store.request_counter_reset(&name).await;
+    store.close().await;
+
+    let database = data.database();
+    let database = database.display();
+    if !requested? {
+        return Err(format!("no agent is named {name:?} (database {database})").into());
+    }
+    eprintln!("Agent {name} may restart its message counter once (database {database})");
     Ok(())
 }
 

@@ -61,5 +61,6 @@ async fn run(command: Command) -> Result<(), Box<dyn Error>> {
         Command::Serve(args) => serve::serve(args).await,
         Command::Token(TokenCommand::Create(args)) => cli::create_token(args).await,
         Command::Agent(AgentCommand::List(data)) => cli::list_agents(data).await,
+        Command::Agent(AgentCommand::ResetCounter(args)) => cli::reset_counter(args).await,
     }
 }

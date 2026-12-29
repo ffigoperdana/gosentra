@@ -15,6 +15,8 @@ pub enum StoreError {
     InvalidMasterKey,
     #[error("the master key does not belong to this database")]
     WrongMasterKey,
+    #[error("no agent with this id")]
+    UnknownAgent,
     #[error("invalid agent name")]
     InvalidAgentName,
     #[error("the token lifetime is out of range")]

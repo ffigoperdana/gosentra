@@ -2,6 +2,7 @@
 //! secure message server.
 
 pub mod authd;
+mod counter;
 pub mod directory;
 mod fsutil;
 pub mod remoted;

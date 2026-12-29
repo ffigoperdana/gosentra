@@ -1,11 +1,12 @@
 //! The enrolled agents, kept in memory and saved in the state database.
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, MutexGuard, PoisonError, RwLock};
 
 use gosentra_proto::enroll::EnrollError;
 use gosentra_proto::keys::{AgentKey, DerivedKey};
-use gosentra_store::{KeySeal, Store, StoreError};
+use gosentra_proto::replay::ReplayWindow;
+use gosentra_store::{KeySeal, Store, StoreError, StoredAgent};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -18,16 +19,27 @@ pub struct Agent {
     pub(crate) key: DerivedKey,
     /// Cancelled when another agent takes over the name.
     pub(crate) revoked: CancellationToken,
+    /// Which messages of the agent have been received, over all connections.
+    window: std::sync::Mutex<ReplayWindow>,
 }
 
 impl Agent {
-    fn new(key: &AgentKey) -> Agent {
+    /// `rx_seq` is the highest message counter known to be used.
+    fn new(key: &AgentKey, rx_seq: u64) -> Agent {
         Agent {
             id: key.id.as_str().into(),
             name: key.name.as_str().into(),
             key: key.derived(),
             revoked: CancellationToken::new(),
+            window: std::sync::Mutex::new(ReplayWindow::starting_at(rx_seq)),
         }
+    }
+
+    /// Never hold the guard across an await.
+    pub(crate) fn window(&self) -> MutexGuard<'_, ReplayWindow> {
+        // Nothing can panic halfway through a change, so a poisoned lock is
+        // still consistent.
+        self.window.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -40,6 +52,9 @@ pub struct AgentDirectory {
     /// Held from saving an agent until `agents` has it, so that both see the
     /// enrollments in the same order.
     enrolling: Mutex<()>,
+    /// The message counters in the database, by agent id. Held while saving, so
+    /// that an older counter never overwrites a newer one.
+    saved_counters: Mutex<HashMap<Arc<str>, u64>>,
 }
 
 impl AgentDirectory {
@@ -48,16 +63,19 @@ impl AgentDirectory {
     pub async fn load(store: Store, seal: KeySeal) -> Result<AgentDirectory, StoreError> {
         store.check_seal(&seal).await?;
         let stored = store.load_agents(&seal).await?;
-        let agents = stored
-            .iter()
-            .map(|stored| Agent::new(&stored.key))
-            .map(|agent| (agent.id.clone(), Arc::new(agent)))
-            .collect();
+        let mut agents = HashMap::new();
+        let mut saved_counters = HashMap::new();
+        for StoredAgent { key, rx_seq } in &stored {
+            let agent = Agent::new(key, *rx_seq);
+            saved_counters.insert(agent.id.clone(), *rx_seq);
+            agents.insert(agent.id.clone(), Arc::new(agent));
+        }
         Ok(AgentDirectory {
             store,
             seal,
             agents: RwLock::new(agents),
             enrolling: Mutex::new(()),
+            saved_counters: Mutex::new(saved_counters),
         })
     }
 
@@ -70,8 +88,48 @@ impl AgentDirectory {
         let _enrolling = self.enrolling.lock().await;
         let now = OffsetDateTime::now_utc();
         let key = self.store.enroll(&self.seal, token, name, now).await?;
-        self.insert(Agent::new(&key));
+        self.insert(Agent::new(&key, 0));
         Ok(key)
+    }
+
+    /// Saves the counters of received messages that changed since the last call.
+    pub async fn save_counters(&self) -> Result<(), StoreError> {
+        let mut saved = self.saved_counters.lock().await;
+        let counters: HashMap<_, _> = self
+            .list()
+            .iter()
+            // The peak, because after a restart rollbacks are measured from it.
+            .map(|agent| (agent.id.clone(), agent.window().peak()))
+            .collect();
+        let changed: Vec<_> = counters
+            .iter()
+            .filter(|(id, peak)| saved.get(*id) != Some(*peak))
+            .map(|(id, peak)| (id.clone(), *peak))
+            .collect();
+        if !changed.is_empty() {
+            self.store.save_rx(&changed).await?;
+            *saved = counters;
+        }
+        Ok(())
+    }
+
+    /// Restarts the counter of `agent` at `seq`, if an operator has asked for
+    /// that. Returns `false` if not.
+    pub(crate) async fn reset_counter(&self, agent: &Agent, seq: u64) -> Result<bool, StoreError> {
+        if !self.store.take_counter_reset(&agent.id).await? {
+            return Ok(false);
+        }
+        *agent.window() = ReplayWindow::starting_at(seq);
+        // Right away: the request is used up, so after a crash the agent would
+        // be locked out again.
+        self.save_counters().await?;
+        Ok(true)
+    }
+
+    /// Reserves a global counter for messages to `agent`.
+    pub(crate) async fn reserve_tx_global(&self, agent: &Agent) -> Result<u32, StoreError> {
+        let now = OffsetDateTime::now_utc();
+        self.store.reserve_tx_global(&agent.id, now).await
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Agent>> {
@@ -104,6 +162,7 @@ impl AgentDirectory {
 pub(crate) mod tests {
     use std::time::Duration;
 
+    use gosentra_proto::replay::First;
     use tempfile::TempDir;
     use tokio::time::timeout;
 
@@ -122,10 +181,15 @@ pub(crate) mod tests {
         (dir, store, directory)
     }
 
-    async fn token(store: &Store, agent_name: Option<&str>) -> String {
+    pub(crate) async fn token(store: &Store, agent_name: Option<&str>) -> String {
         let ttl = Duration::from_secs(3600);
         let new = store.create_token(agent_name, ttl, OffsetDateTime::now_utc());
         new.await.unwrap().token
+    }
+
+    async fn saved_counters(store: &Store) -> Vec<u64> {
+        let agents = store.load_agents(&seal()).await.unwrap();
+        agents.iter().map(|agent| agent.rx_seq).collect()
     }
 
     fn ids(directory: &AgentDirectory) -> Vec<String> {
@@ -198,12 +262,13 @@ pub(crate) mod tests {
     async fn lists_agents_by_number() {
         let (_dir, _store, directory) = directory().await;
         for id in ["1000", "999", "002", "1001", "010"] {
-            directory.insert(Agent::new(&AgentKey {
+            let key = AgentKey {
                 id: id.to_owned(),
                 name: format!("web{id}"),
                 ip: "any".to_owned(),
                 raw_key: "0".repeat(64),
-            }));
+            };
+            directory.insert(Agent::new(&key, 0));
         }
         assert_eq!(ids(&directory), ["002", "010", "999", "1000", "1001"]);
     }
@@ -223,6 +288,27 @@ pub(crate) mod tests {
 
         drop(unfinished);
         directory.enroll(Some(&text), "web01").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn saves_the_peaks_that_changed() {
+        let (_dir, store, directory) = directory().await;
+        for name in ["web01", "web02"] {
+            let text = token(&store, None).await;
+            directory.enroll(Some(&text), name).await.unwrap();
+        }
+        let web01 = directory.get("001").unwrap();
+        assert!(web01.window().accept(50_000));
+        let rollback = web01.window().accept_first(40_000, false);
+        assert_eq!(rollback, First::RolledBack);
+        directory.save_counters().await.unwrap();
+        assert_eq!(saved_counters(&store).await, [50_000, 0]);
+
+        // Shows below that the counter of web01 is not written again.
+        store.save_rx(&[(web01.id.clone(), 1)]).await.unwrap();
+        assert!(directory.get("002").unwrap().window().accept(7));
+        directory.save_counters().await.unwrap();
+        assert_eq!(saved_counters(&store).await, [1, 7]);
     }
 
     #[tokio::test]

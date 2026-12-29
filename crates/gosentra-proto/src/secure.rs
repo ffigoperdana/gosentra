@@ -26,7 +26,7 @@ const IV: [u8; 16] = *b"FEDCBA0987654321";
 /// Length of the hex MD5 in front of `R`.
 const CHECKSUM_LEN: usize = 32;
 /// The local counter never exceeds this before the global counter advances.
-const LOCAL_MAX: u16 = 9997;
+pub const LOCAL_MAX: u16 = 9997;
 
 /// Sequence counters of outgoing messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

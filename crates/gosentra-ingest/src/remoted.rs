@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use gosentra_proto::ProtoError;
@@ -19,9 +19,10 @@ use gosentra_proto::control::{
 };
 use gosentra_proto::event::parse_event;
 use gosentra_proto::frame::{split_frame, write_frame};
-use gosentra_proto::keys::DerivedKey;
+use gosentra_proto::replay::{First, sequence};
 use gosentra_proto::rsync::{RsyncMsg, parse_rsync};
-use gosentra_proto::secure::{Counters, MAX_PAYLOAD, decode, encode, split_agent_id};
+use gosentra_proto::secure::{MAX_PAYLOAD, decode, encode, split_agent_id};
+use gosentra_store::StoreError;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -31,6 +32,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::counter::TxCounter;
 use crate::directory::{Agent, AgentDirectory};
 
 const PING: &[u8] = b"#ping";
@@ -236,6 +238,12 @@ impl Registry {
         // still consistent.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Whether the agent has a session, or one that waits to register.
+    fn is_live(&self, agent_id: &str) -> bool {
+        let sessions = self.lock();
+        sessions.current.contains_key(agent_id) || sessions.waiting.contains_key(agent_id)
+    }
 }
 
 #[derive(Clone)]
@@ -301,6 +309,15 @@ enum SessionError {
         agent_id: String,
         source: ProtoError,
     },
+    #[error("message counter {seq} of agent {agent_name:?} is used up")]
+    Replayed {
+        agent_name: Arc<str>,
+        seq: u64,
+        /// The highest counter received from the agent.
+        peak: u64,
+    },
+    #[error("the state database failed")]
+    Store(#[from] StoreError),
 }
 
 impl SessionError {
@@ -310,6 +327,13 @@ impl SessionError {
             Self::Io(_) | Self::Timeout | Self::Closed => {
                 tracing::debug!(%peer, error = ?self, "agent connection ended");
             }
+            Self::Replayed { .. } => tracing::warn!(
+                %peer,
+                error = ?self,
+                "closing agent connection: a replayed message, or the agent was restored from \
+                 an old copy and needs `gosentra agent reset-counter`"
+            ),
+            Self::Store(_) => tracing::error!(%peer, error = ?self, "closing agent connection"),
             _ => tracing::warn!(%peer, error = ?self, "closing agent connection"),
         }
     }
@@ -318,6 +342,8 @@ impl SessionError {
 /// A decrypted and verified message.
 struct Message {
     agent: Arc<Agent>,
+    /// Its counter, which the receiver still has to check.
+    seq: u64,
     payload: Vec<u8>,
 }
 
@@ -347,7 +373,7 @@ impl Service {
             Some(Err(_)) => return Err(SessionError::Timeout),
             None => None,
         };
-        let Some(Message { agent, payload }) = first else {
+        let Some(Message { agent, payload, .. }) = first else {
             return Ok(());
         };
         let agent_id = &*agent.id;
@@ -364,7 +390,13 @@ impl Service {
             self.unregister(agent_id, &session, shutdown).await;
             return Ok(());
         }
-        let writer = run_writer(writer, queue, agent.clone(), session.close.clone());
+        let writer = run_writer(
+            writer,
+            queue,
+            self.agents.clone(),
+            agent.clone(),
+            session.close.clone(),
+        );
         let writer = tokio::spawn(writer);
         // A guard, so that the writer also stops if handling a message panics.
         let close_on_exit = session.close.clone().drop_guard();
@@ -391,7 +423,9 @@ impl Service {
     ) -> Result<Option<Message>, SessionError> {
         while let Some(frame) = frames.next().await? {
             if frame != PING {
-                return self.open(&frame, None).await.map(Some);
+                let message = self.open(&frame, None).await?;
+                self.accept_first(&message).await?;
+                return Ok(Some(message));
             }
             let mut pong = BytesMut::new();
             write_frame(PONG, &mut pong)?;
@@ -414,10 +448,45 @@ impl Service {
                 session.queue(Outbound::Pong).await?;
             } else {
                 let message = self.open(&frame, Some(agent)).await?;
-                self.handle(session, &agent.id, &message.payload).await?;
+                if agent.window().accept(message.seq) {
+                    self.handle(session, &agent.id, &message.payload).await?;
+                } else {
+                    count_replayed();
+                    tracing::warn!(agent_id = ?agent.id, seq = message.seq, "replayed message skipped");
+                }
             }
         }
         Ok(())
+    }
+
+    /// Checks the counter of the first message of a connection. A refused one
+    /// is still accepted if an operator has asked for a reset.
+    async fn accept_first(&self, message: &Message) -> Result<(), SessionError> {
+        let Message { agent, seq, .. } = message;
+        let is_live = self.registry.is_live(&agent.id);
+        let (first, peak) = {
+            let mut window = agent.window();
+            (window.accept_first(*seq, is_live), window.peak())
+        };
+        match first {
+            First::Accepted => Ok(()),
+            First::RolledBack => {
+                tracing::warn!(agent_name = ?agent.name, seq, peak, "message counter went back while the agent was offline");
+                Ok(())
+            }
+            First::Refused if self.agents.reset_counter(agent, *seq).await? => {
+                tracing::warn!(agent_name = ?agent.name, seq, peak, "message counter restarted, as requested");
+                Ok(())
+            }
+            First::Refused => {
+                count_replayed();
+                Err(SessionError::Replayed {
+                    agent_name: agent.name.clone(),
+                    seq: *seq,
+                    peak,
+                })
+            }
+        }
     }
 
     /// Decrypts and verifies a message. If the connection is already bound to
@@ -446,6 +515,7 @@ impl Service {
         }
         Ok(Message {
             agent,
+            seq: sequence(decoded.global, decoded.local),
             payload: decoded.payload,
         })
     }
@@ -625,6 +695,10 @@ impl Service {
     }
 }
 
+fn count_replayed() {
+    metrics::counter!("gosentra_messages_refused_total", "reason" => "replayed").increment(1);
+}
+
 /// Splits what arrives on a socket into frames.
 struct FrameReader {
     stream: OwnedReadHalf,
@@ -658,14 +732,18 @@ impl FrameReader {
 async fn run_writer(
     stream: OwnedWriteHalf,
     queue: mpsc::Receiver<Outbound>,
+    agents: Arc<AgentDirectory>,
     agent: Arc<Agent>,
     close: CancellationToken,
 ) {
     let _close_on_exit = close.clone().drop_guard();
-    let written = close.run_until_cancelled(write_messages(stream, queue, &agent.key));
+    let written = close.run_until_cancelled(write_messages(stream, queue, &agents, &agent));
     match written.await {
         Some(Err(SessionError::Io(err))) => {
             tracing::debug!(error = ?err, "writing to agent failed");
+        }
+        Some(Err(SessionError::Store(err))) => {
+            tracing::error!(agent_id = ?agent.id, error = ?err, "closing agent connection");
         }
         Some(Err(err)) => {
             tracing::warn!(agent_id = ?agent.id, error = ?err, "closing agent connection");
@@ -677,13 +755,10 @@ async fn run_writer(
 async fn write_messages(
     mut stream: OwnedWriteHalf,
     mut queue: mpsc::Receiver<Outbound>,
-    key: &DerivedKey,
+    agents: &AgentDirectory,
+    agent: &Agent,
 ) -> Result<(), SessionError> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    let mut counters = Counters {
-        global: now.map_or(0, |now| now.as_secs() as u32),
-        local: 0,
-    };
+    let mut counter = TxCounter::new(agents, agent);
     let mut out = BytesMut::new();
     while let Some(item) = queue.recv().await {
         out.clear();
@@ -691,7 +766,8 @@ async fn write_messages(
             Outbound::Pong => write_frame(PONG, &mut out)?,
             // Encoded here, so that the counters rise in the order of sending.
             Outbound::Message(payload) => {
-                let msg = encode(&payload, key, counters.next(), rand::random())?;
+                let counter = counter.next().await?;
+                let msg = encode(&payload, &agent.key, counter, rand::random())?;
                 write_frame(&msg, &mut out)?;
             }
         }
@@ -747,7 +823,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::directory::tests::directory;
+    use crate::directory::tests::{directory, token};
 
     const ID: &str = "001";
 
@@ -787,9 +863,7 @@ mod tests {
     #[tokio::test]
     async fn message_that_cannot_be_encoded_closes_the_session() {
         let (_dir, store, agents) = directory().await;
-        let ttl = Duration::from_secs(3600);
-        let token = store.create_token(None, ttl, time::OffsetDateTime::now_utc());
-        let token = token.await.unwrap().token;
+        let token = token(&store, None).await;
         let key = agents.enroll(Some(&token), "web01").await.unwrap();
         let listener = TcpListener::bind(peer(0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -802,7 +876,7 @@ mod tests {
         let close = CancellationToken::new();
 
         let agent = agents.get(&key.id).unwrap();
-        let writer = run_writer(writer, queue, agent, close.clone());
+        let writer = run_writer(writer, queue, Arc::new(agents), agent, close.clone());
 
         timeout(Duration::from_secs(5), writer).await.unwrap();
         assert!(close.is_cancelled());

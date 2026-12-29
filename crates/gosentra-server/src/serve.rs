@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{ServeArgs, create_private_dir, read_master_key};
@@ -20,6 +20,9 @@ const EVENT_BUFFER: usize = 20_000;
 /// Time the servers get to stop. Short, because a half-sent API request would
 /// otherwise delay the exit until `docker stop` kills the process.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often the counters of received messages are saved. After a crash,
+/// messages of this last while can be replayed.
+const SAVE_COUNTERS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Runs the servers until a shutdown signal. Fails if any of them cannot start
 /// or ends by itself.
@@ -78,7 +81,7 @@ pub async fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         "gosentra started"
     );
 
-    let state = SpikeState::new(remoted.handle(), agents);
+    let state = SpikeState::new(remoted.handle(), agents.clone());
     let shutdown = CancellationToken::new();
     let mut tasks = JoinSet::new();
     let app = router(state.clone());
@@ -92,19 +95,25 @@ pub async fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     tasks.spawn(authd.run(shutdown.clone()));
     tasks.spawn(remoted.run(shutdown.clone()));
     tasks.spawn(forward_events(events, state));
+    tasks.spawn(save_counters_regularly(agents.clone(), shutdown.clone()));
 
     let ended_early = tokio::select! {
         () = shutdown_signal(&mut terminate, &mut interrupt) => None,
         ended = tasks.join_next() => ended,
     };
     shutdown.cancel();
-    let drain = async {
-        while tasks.join_next().await.is_some() {}
+    let ended = async { while tasks.join_next().await.is_some() {} };
+    if timeout(SHUTDOWN_TIMEOUT, ended).await.is_err() {
+        tracing::warn!("servers did not stop in time");
+    }
+    // Not part of the wait above, which an unfinished API request can use up.
+    let close = async {
+        save_counters(&agents).await;
         // Also waits for an enrollment that is being saved.
         store.close().await;
     };
-    if timeout(SHUTDOWN_TIMEOUT, drain).await.is_err() {
-        tracing::warn!("servers did not stop in time");
+    if timeout(SHUTDOWN_TIMEOUT, close).await.is_err() {
+        tracing::warn!("the database was not closed in time");
     }
 
     match ended_early {
@@ -123,6 +132,20 @@ async fn shutdown_signal(terminate: &mut Signal, interrupt: &mut Signal) {
         _ = interrupt.recv() => {}
     }
     tracing::info!("shutting down");
+}
+
+async fn save_counters_regularly(agents: Arc<AgentDirectory>, shutdown: CancellationToken) {
+    let wait = || shutdown.run_until_cancelled(sleep(SAVE_COUNTERS_INTERVAL));
+    while wait().await.is_some() {
+        save_counters(&agents).await;
+    }
+}
+
+/// A failure is only logged: the counters stay in memory for the next time.
+async fn save_counters(agents: &AgentDirectory) {
+    if let Err(err) = agents.save_counters().await {
+        tracing::error!(error = ?err, "saving message counters failed");
+    }
 }
 
 /// Logs each event and hands it to the API state, until the server is gone.

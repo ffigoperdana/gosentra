@@ -1,10 +1,16 @@
 //! Runs the real binary, the way an operator does.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
+use gosentra_proto::keys::AgentKey;
+use gosentra_proto::secure::encode;
 use gosentra_store::{KeySeal, Store};
+use serde_json::Value;
 use tempfile::TempDir;
 use time::OffsetDateTime;
 
@@ -15,14 +21,31 @@ fn data_dir() -> (TempDir, PathBuf) {
     (dir, data_dir)
 }
 
-fn gosentra<const N: usize>(data_dir: &Path, args: [&str; N]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gosentra"))
+fn command(data_dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gosentra"));
+    command
         .env_clear()
         .args(args)
         .arg("--data-dir")
-        .arg(data_dir)
-        .output()
-        .unwrap()
+        .arg(data_dir);
+    command
+}
+
+fn gosentra<'a>(data_dir: &Path, args: impl AsRef<[&'a str]>) -> Output {
+    command(data_dir, args.as_ref()).output().unwrap()
+}
+
+/// `gosentra serve` on free ports.
+fn serve(data_dir: &Path, key_file: &Path) -> Command {
+    let args = [
+        "serve",
+        "--master-key-file",
+        key_file.to_str().unwrap(),
+        "--authd-addr=127.0.0.1:0",
+        "--remoted-addr=127.0.0.1:0",
+        "--spike-api-addr=127.0.0.1:0",
+    ];
+    command(data_dir, &args)
 }
 
 /// Requires success and returns stdout and stderr.
@@ -47,6 +70,15 @@ fn seal(byte: &str) -> KeySeal {
 
 async fn open_store(data_dir: &Path) -> Store {
     Store::open(&data_dir.join("gosentra.db")).await.unwrap()
+}
+
+/// Enrolls an agent, its key sealed with `seal("a1")`.
+async fn enroll(store: &Store, name: &str) -> AgentKey {
+    let (seal, now) = (seal("a1"), OffsetDateTime::now_utc());
+    let ttl = Duration::from_secs(60);
+    let new = store.create_token(None, ttl, now).await.unwrap();
+    let enrolled = store.enroll(&seal, Some(&new.token), name, now);
+    enrolled.await.unwrap()
 }
 
 #[tokio::test]
@@ -111,6 +143,7 @@ fn data_dir_is_private() {
 #[tokio::test]
 async fn agent_list_shows_enrolled_agents() {
     let (_dir, data_dir) = data_dir();
+    succeed(gosentra(&data_dir, ["token", "create"]));
     let (stdout, _) = succeed(gosentra(&data_dir, ["agent", "list"]));
     assert_eq!(stdout, "");
 
@@ -118,7 +151,7 @@ async fn agent_list_shows_enrolled_agents() {
     let seal = seal("a1");
     let enrolled_at = OffsetDateTime::from_unix_timestamp(1_798_500_000).unwrap();
     for name in ["web01", "db-01.example.internal"] {
-        let ttl = std::time::Duration::from_secs(60);
+        let ttl = Duration::from_secs(60);
         let new = store.create_token(None, ttl, enrolled_at).await.unwrap();
         let enrolled = store.enroll(&seal, Some(&new.token), name, enrolled_at);
         enrolled.await.unwrap();
@@ -137,6 +170,44 @@ async fn agent_list_shows_enrolled_agents() {
             ["002", "db-01.example.internal", "enrolled", time]
         ]
     );
+}
+
+/// An empty database would only hide that the data directory is mistyped.
+#[test]
+fn agent_commands_do_not_create_a_database() {
+    let (_dir, data_dir) = data_dir();
+    let fails = || {
+        for args in [&["agent", "list"][..], &["agent", "reset-counter", "web01"]] {
+            let stderr = fail(gosentra(&data_dir, args), 1);
+            assert!(stderr.contains("gosentra.db"), "{stderr}");
+            assert!(stderr.contains("No such file"), "{stderr}");
+        }
+    };
+    fails();
+    assert!(!data_dir.exists());
+
+    fs::create_dir(&data_dir).unwrap();
+    fails();
+    assert_eq!(fs::read_dir(&data_dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn agent_reset_counter_asks_the_server_for_a_reset() {
+    let (_dir, data_dir) = data_dir();
+    succeed(gosentra(&data_dir, ["token", "create"]));
+    let store = open_store(&data_dir).await;
+    let key = enroll(&store, "web01").await;
+
+    let args = ["agent", "reset-counter", "web02"];
+    let stderr = fail(gosentra(&data_dir, args), 1);
+    assert!(stderr.contains("web02"), "{stderr}");
+    assert!(!store.take_counter_reset(&key.id).await.unwrap());
+
+    let args = ["agent", "reset-counter", "web01"];
+    let (stdout, stderr) = succeed(gosentra(&data_dir, args));
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("web01"), "{stderr}");
+    assert!(store.take_counter_reset(&key.id).await.unwrap());
 }
 
 #[test]
@@ -158,19 +229,55 @@ async fn serve_refuses_another_master_key() {
     let key_file = dir.path().join("master.key");
     let other_key = "b2".repeat(32);
     fs::write(&key_file, format!("{other_key}\n")).unwrap();
-    let args = [
-        "serve",
-        "--master-key-file",
-        key_file.to_str().unwrap(),
-        "--authd-addr=127.0.0.1:0",
-        "--remoted-addr=127.0.0.1:0",
-        "--spike-api-addr=127.0.0.1:0",
-    ];
-    let stderr = fail(gosentra(&data_dir, args), 1);
+    let stderr = fail(serve(&data_dir, &key_file).output().unwrap(), 1);
     assert!(
         stderr.contains("does not belong to this database"),
         "{stderr}"
     );
     assert!(stderr.contains("master.key"), "{stderr}");
     assert!(!stderr.contains(&other_key));
+}
+
+#[tokio::test]
+async fn serve_saves_the_counters_of_agents_when_it_stops() {
+    let (dir, data_dir) = data_dir();
+    succeed(gosentra(&data_dir, ["token", "create"]));
+    let store = open_store(&data_dir).await;
+    store.check_seal(&seal("a1")).await.unwrap();
+    let key = enroll(&store, "web01").await;
+
+    let key_file = dir.path().join("master.key");
+    fs::write(&key_file, "a1".repeat(32)).unwrap();
+    let mut server = serve(&data_dir, &key_file)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = BufReader::new(server.stderr.take().unwrap()).lines();
+    let started = log.find(|line| line.as_ref().unwrap().contains("gosentra started"));
+    let started: Value = serde_json::from_str(&started.unwrap().unwrap()).unwrap();
+    let connect = |service: &str| {
+        let addr = started["fields"][service].as_str().unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    };
+
+    let mut agent = connect("remoted");
+    let startup = encode(b"#!-agent startup {}", &key.derived(), (3, 42), 1).unwrap();
+    let msg = [&b"!001!"[..], &startup].concat();
+    agent.write_all(&(msg.len() as u32).to_le_bytes()).unwrap();
+    agent.write_all(&msg).unwrap();
+    agent.read_exact(&mut [0; 4]).expect("no ack");
+    // Delays the end of the server until it gives up on the API.
+    let mut api_client = connect("spike_api");
+    api_client.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+
+    let kill = format!("kill {}", server.id());
+    let killed = Command::new("sh").args(["-c", &kill]).status().unwrap();
+    assert!(killed.success());
+    assert!(server.wait().unwrap().success());
+    let agents = store.load_agents(&seal("a1")).await.unwrap();
+    assert_eq!(agents[0].rx_seq, 30_042);
 }

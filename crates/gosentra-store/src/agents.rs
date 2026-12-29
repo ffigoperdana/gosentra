@@ -1,5 +1,7 @@
 //! Enrolled agents.
 
+use std::sync::Arc;
+
 use gosentra_proto::enroll::EnrollError;
 use gosentra_proto::keys::{AgentKey, generate_raw_key, validate_agent_name};
 use time::OffsetDateTime;
@@ -148,11 +150,85 @@ impl Store {
             })
             .collect()
     }
+
+    /// Reserves a global counter for messages to the agent: higher than any
+    /// before, and at least the current unix time. The time keeps it rising even
+    /// if the database is restored from an old backup.
+    pub async fn reserve_tx_global(
+        &self,
+        agent_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<u32, StoreError> {
+        // A time outside of what the counter can hold must not use it up.
+        let now = u32::try_from(now.unix_timestamp()).unwrap_or(0);
+        let reserved: Option<i64> = sqlx::query_scalar(
+            "UPDATE agents SET tx_global = MAX(tx_global + 1, ?) WHERE id = ? RETURNING tx_global",
+        )
+        .bind(now)
+        .bind(row_id(agent_id)?)
+        .fetch_optional(&self.writer)
+        .await?;
+        let reserved = reserved.ok_or(StoreError::UnknownAgent)?;
+        u32::try_from(reserved).map_err(|_| {
+            StoreError::Corrupt(format!("agent {agent_id}: its outgoing counter ran out"))
+        })
+    }
+
+    /// Saves the highest counter received per agent id, as given: after a reset
+    /// it is lower than before. Agents that no longer exist are skipped.
+    pub async fn save_rx(&self, counters: &[(Arc<str>, u64)]) -> Result<(), StoreError> {
+        let mut tx = self.writer.begin_with("BEGIN IMMEDIATE").await?;
+        for (agent_id, rx_seq) in counters {
+            sqlx::query("UPDATE agents SET rx_seq = ? WHERE id = ?")
+                // Fits: on the wire a counter has 14 digits.
+                .bind(*rx_seq as i64)
+                .bind(row_id(agent_id)?)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Lets the agent restart its message counter once, however low. Returns
+    /// `false` if no agent has this name.
+    pub async fn request_counter_reset(&self, name: &str) -> Result<bool, StoreError> {
+        let updated = sqlx::query("UPDATE agents SET rx_reset = 1 WHERE name = ?")
+            .bind(name)
+            .execute(&self.writer)
+            .await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    /// Uses up a requested counter reset. Returns `false` if there is none.
+    pub async fn take_counter_reset(&self, agent_id: &str) -> Result<bool, StoreError> {
+        let id = row_id(agent_id)?;
+        // Read first: a replayed message is enough to get here, and must not
+        // cause a disk write each time.
+        let requested: Option<bool> =
+            sqlx::query_scalar("SELECT rx_reset FROM agents WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.reader)
+                .await?;
+        if requested != Some(true) {
+            return Ok(false);
+        }
+        let updated = sqlx::query("UPDATE agents SET rx_reset = 0 WHERE id = ? AND rx_reset = 1")
+            .bind(id)
+            .execute(&self.writer)
+            .await?;
+        Ok(updated.rows_affected() > 0)
+    }
 }
 
 /// The form in which agents know their id.
 fn agent_id(id: i64) -> String {
     format!("{id:03}")
+}
+
+/// The reverse of [`agent_id`].
+fn row_id(agent_id: &str) -> Result<i64, StoreError> {
+    agent_id.parse().map_err(|_| StoreError::UnknownAgent)
 }
 
 fn agent_key(id: i64, name: String, raw_key: String) -> AgentKey {
@@ -170,6 +246,7 @@ mod tests {
     use std::time::Duration;
 
     use gosentra_proto::enroll::EnrollError;
+    use time::OffsetDateTime;
 
     use crate::testutil::{NOW, seal, store, token};
     use crate::{AgentInfo, Store, StoreError};
@@ -418,6 +495,105 @@ mod tests {
             let err = store.load_agents(&seal()).await.unwrap_err().to_string();
             assert!(err.contains(r#"agent 002 "web02""#), "{damage}: {err}");
         }
+    }
+
+    /// A store with the agents `web01` and `web02`, ids 1 and 2.
+    async fn store_with_agents() -> (tempfile::TempDir, Store) {
+        let (dir, _path, store) = store().await;
+        for name in ["web01", "web02"] {
+            let text = token(&store, None).await;
+            store.enroll(&seal(), Some(&text), name, NOW).await.unwrap();
+        }
+        (dir, store)
+    }
+
+    async fn rx_seqs(store: &Store) -> Vec<u64> {
+        let agents = store.load_agents(&seal()).await.unwrap();
+        agents.iter().map(|agent| agent.rx_seq).collect()
+    }
+
+    #[tokio::test]
+    async fn reserve_tx_global_always_rises() {
+        let (_dir, store) = store_with_agents().await;
+        let now = u32::try_from(NOW.unix_timestamp()).unwrap();
+        let hour = Duration::from_secs(3600);
+
+        // The clock stands still, goes back an hour, then ahead by one.
+        let mut reserved = Vec::new();
+        for time in [NOW, NOW, NOW - hour, NOW + hour, NOW] {
+            reserved.push(store.reserve_tx_global("001", time).await.unwrap());
+        }
+        assert_eq!(
+            reserved,
+            [now, now + 1, now + 2, now + 3600, now + 3601],
+            "started at {now}"
+        );
+        // Each agent has its own.
+        assert_eq!(store.reserve_tx_global("002", NOW).await.unwrap(), now);
+    }
+
+    #[tokio::test]
+    async fn reserve_tx_global_ignores_a_time_that_does_not_fit() {
+        let (_dir, store) = store_with_agents().await;
+        let after_2106 = OffsetDateTime::from_unix_timestamp(1 << 32).unwrap();
+        let before_1970 = OffsetDateTime::from_unix_timestamp(-1).unwrap();
+        for (time, expected) in [(after_2106, 1), (before_1970, 2)] {
+            let reserved = store.reserve_tx_global("001", time).await;
+            assert_eq!(reserved.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_counter_is_reserved_for_an_unknown_agent() {
+        let (_dir, store) = store_with_agents().await;
+        for id in ["003", "", "web01"] {
+            assert!(matches!(
+                store.reserve_tx_global(id, NOW).await,
+                Err(StoreError::UnknownAgent)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn received_counters_are_saved_as_given() {
+        let (_dir, store) = store_with_agents().await;
+        store
+            .save_rx(&[("001".into(), 50_000), ("002".into(), 7)])
+            .await
+            .unwrap();
+        assert_eq!(rx_seqs(&store).await, [50_000, 7]);
+
+        // Lower than before, next to an agent that is gone.
+        store
+            .save_rx(&[("009".into(), 1), ("001".into(), 3)])
+            .await
+            .unwrap();
+        assert_eq!(rx_seqs(&store).await, [3, 7]);
+    }
+
+    #[tokio::test]
+    async fn counter_reset_is_taken_once() {
+        let (_dir, store) = store_with_agents().await;
+        assert!(!store.take_counter_reset("001").await.unwrap());
+        assert!(!store.request_counter_reset("web03").await.unwrap());
+
+        for _ in 0..2 {
+            assert!(store.request_counter_reset("web01").await.unwrap());
+            assert!(!store.take_counter_reset("002").await.unwrap());
+            assert!(store.take_counter_reset("001").await.unwrap());
+            assert!(!store.take_counter_reset("001").await.unwrap());
+        }
+    }
+
+    /// Anyone who replays a recorded message can trigger the question.
+    #[tokio::test]
+    async fn asking_for_a_missing_counter_reset_writes_nothing() {
+        let (_dir, store) = store_with_agents().await;
+        // Keeps every write waiting.
+        let _write_lock = store.writer.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let question = store.take_counter_reset("001");
+        let answer = tokio::time::timeout(Duration::from_secs(1), question).await;
+        assert!(!answer.expect("waited for the write lock").unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -3,7 +3,7 @@
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -28,19 +28,28 @@ pub fn seal() -> KeySeal {
 pub struct TestDirectory {
     pub agents: Arc<AgentDirectory>,
     pub store: Store,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl TestDirectory {
     pub async fn new() -> TestDirectory {
-        let dir = tempfile::tempdir().unwrap();
+        TestDirectory::open(tempfile::tempdir().unwrap()).await
+    }
+
+    async fn open(dir: TempDir) -> TestDirectory {
         let store = Store::open(&dir.path().join("gosentra.db")).await.unwrap();
         let agents = AgentDirectory::load(store.clone(), seal()).await.unwrap();
         TestDirectory {
             agents: Arc::new(agents),
             store,
-            _dir: dir,
+            dir,
         }
+    }
+
+    /// Loads everything again from the database file, saving nothing before.
+    pub async fn reopen(self) -> TestDirectory {
+        self.store.close().await;
+        TestDirectory::open(self.dir).await
     }
 
     pub async fn token(&self, agent_name: Option<&str>) -> String {
@@ -57,26 +66,47 @@ impl TestDirectory {
     }
 }
 
+/// The message counters that an agent keeps on its disk; clones share them.
+#[derive(Clone)]
+pub struct AgentCounters(Arc<Mutex<Counters>>);
+
+impl AgentCounters {
+    /// As on a newly enrolled agent.
+    pub fn new() -> AgentCounters {
+        AgentCounters(Arc::new(Mutex::new(Counters {
+            global: 0,
+            local: 0,
+        })))
+    }
+
+    /// Makes the next message use `local + 1`.
+    pub fn set(&self, global: u32, local: u16) {
+        *self.0.lock().unwrap() = Counters { global, local };
+    }
+
+    fn next(&self) -> (u32, u16) {
+        self.0.lock().unwrap().next()
+    }
+}
+
 /// A minimal agent, built only on `gosentra-proto`.
 pub struct FakeAgent {
     stream: TcpStream,
     buf: BytesMut,
     id: String,
     key: DerivedKey,
-    counters: Counters,
+    counters: AgentCounters,
 }
 
 impl FakeAgent {
-    pub async fn connect(addr: SocketAddr, key: AgentKey) -> FakeAgent {
+    /// Connects with the counters where the last connection left them.
+    pub async fn connect(addr: SocketAddr, key: AgentKey, counters: AgentCounters) -> FakeAgent {
         FakeAgent {
             stream: TcpStream::connect(addr).await.unwrap(),
             buf: BytesMut::new(),
             key: key.derived(),
             id: key.id,
-            counters: Counters {
-                global: 0,
-                local: 0,
-            },
+            counters,
         }
     }
 

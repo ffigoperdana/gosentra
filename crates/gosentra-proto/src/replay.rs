@@ -76,6 +76,10 @@ impl ReplayWindow {
     /// no other connection of the agent is live, a counter at most [`ROLLBACK`]
     /// below the peak is taken as well. Measured from the peak, so that
     /// rollbacks cannot be chained.
+    ///
+    /// Numbers between the rolled-back counter and the peak are accepted again
+    /// after a rollback, so a recording within [`ROLLBACK`] of the peak can be
+    /// replayed on each reconnect while the agent is offline.
     pub fn accept_first(&mut self, seq: u64, agent_is_live: bool) -> First {
         if self.accept(seq) {
             First::Accepted
