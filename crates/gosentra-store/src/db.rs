@@ -117,6 +117,11 @@ pub(crate) fn unix_millis(time: OffsetDateTime) -> i64 {
     (time.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
+/// `None` if the time does not fit, which only a damaged database can cause.
+pub(crate) fn from_unix_millis(millis: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,7 +12,6 @@ use gosentra_proto::keys::AgentKey;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -20,7 +19,8 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
-use crate::keystore::{KeyStore, write_atomic};
+use crate::directory::AgentDirectory;
+use crate::fsutil::write_atomic;
 
 /// Longest accepted request line, including the newline.
 const MAX_REQUEST: usize = 4096;
@@ -33,7 +33,6 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
 pub struct AuthdConfig {
     pub addr: SocketAddr,
-    pub password: Option<String>,
     /// Holds `authd.crt` and `authd.key`, generated on first use.
     pub tls_dir: PathBuf,
 }
@@ -48,33 +47,17 @@ pub struct Authd {
 /// What every connection needs.
 struct Service {
     acceptor: TlsAcceptor,
-    password: Option<String>,
-    keys: Arc<KeyStore>,
+    agents: Arc<AgentDirectory>,
 }
 
 impl Authd {
-    /// Fails with `InvalidInput` for a password that is empty or has a space.
-    pub async fn bind(cfg: AuthdConfig, keys: Arc<KeyStore>) -> io::Result<Authd> {
-        // An empty password protects nothing, and the request parser ends a
-        // password at the first space.
-        if let Some(password) = &cfg.password
-            && (password.is_empty() || password.contains(' '))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "enrollment password must be non-empty and without spaces",
-            ));
-        }
+    pub async fn bind(cfg: AuthdConfig, agents: Arc<AgentDirectory>) -> io::Result<Authd> {
         let acceptor = tls_acceptor(&cfg.tls_dir)?;
         let listener = TcpListener::bind(cfg.addr).await?;
         Ok(Authd {
             local_addr: listener.local_addr()?,
             listener,
-            service: Arc::new(Service {
-                acceptor,
-                password: cfg.password,
-                keys,
-            }),
+            service: Arc::new(Service { acceptor, agents }),
         })
     }
 
@@ -148,17 +131,15 @@ impl Service {
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .ok_or(EnrollError::InvalidRequest)?;
         let request = parse_enroll_request(line)?;
-        if let Some(expected) = &self.password {
-            let matches = request
-                .password
-                .is_some_and(|given| bool::from(given.as_bytes().ct_eq(expected.as_bytes())));
-            if !matches {
-                return Err(EnrollError::InvalidPassword);
-            }
-        }
-        // Persisting syncs to disk, which must not block a runtime worker.
-        let keys = self.keys.clone();
-        tokio::task::spawn_blocking(move || keys.enroll(&request.name))
+        let agents = self.agents.clone();
+        let enrollment = async move {
+            // Agents send the enrollment token as their password.
+            let token = request.password.as_deref();
+            agents.enroll(token, &request.name).await
+        };
+        // A task of its own, because this one ends with the connection, and an
+        // enrollment must not stop halfway.
+        tokio::spawn(enrollment)
             .await
             .map_err(|err| EnrollError::Internal(err.to_string()))?
     }
@@ -188,9 +169,24 @@ async fn read_line<'a>(
 fn tls_acceptor(dir: &Path) -> io::Result<TlsAcceptor> {
     let cert_path = dir.join("authd.crt");
     let key_path = dir.join("authd.key");
-    // The key is written first: a certificate without one was put there by
-    // someone else and must not be overwritten.
-    if !cert_path.try_exists()? {
+    let has_cert = cert_path.try_exists()?;
+    if has_cert != key_path.try_exists()? {
+        // The remaining file may be the operator's own, so it is not replaced.
+        let (present, missing) = if has_cert {
+            (cert_path, key_path)
+        } else {
+            (key_path, cert_path)
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} is missing; restore it, or delete {} to get a new certificate",
+                missing.display(),
+                present.display()
+            ),
+        ));
+    }
+    if !has_cert {
         fs::create_dir_all(dir)?;
         let generated = rcgen::generate_simple_self_signed(vec!["gosentra".to_owned()])
             .map_err(io::Error::other)?;

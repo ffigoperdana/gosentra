@@ -4,7 +4,7 @@ use gosentra_proto::enroll::EnrollError;
 use gosentra_proto::keys::{AgentKey, generate_raw_key, validate_agent_name};
 use time::OffsetDateTime;
 
-use crate::db::unix_millis;
+use crate::db::{from_unix_millis, unix_millis};
 use crate::tokens::hash_token;
 use crate::{KeySeal, Store, StoreError};
 
@@ -14,6 +14,14 @@ pub struct StoredAgent {
     pub key: AgentKey,
     /// The highest message counter saved for this agent.
     pub rx_seq: u64,
+}
+
+/// What an operator sees of an agent.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AgentInfo {
+    pub id: String,
+    pub name: String,
+    pub enrolled_at: OffsetDateTime,
 }
 
 impl Store {
@@ -119,6 +127,27 @@ impl Store {
             })
             .collect()
     }
+
+    /// Lists all agents without their keys, ordered by id.
+    pub async fn list_agents(&self) -> Result<Vec<AgentInfo>, StoreError> {
+        let rows: Vec<(i64, String, i64)> =
+            sqlx::query_as("SELECT id, name, enrolled_at FROM agents ORDER BY id")
+                .fetch_all(&self.reader)
+                .await?;
+        rows.into_iter()
+            .map(|(id, name, enrolled_at)| {
+                let id = agent_id(id);
+                let enrolled_at = from_unix_millis(enrolled_at).ok_or_else(|| {
+                    StoreError::Corrupt(format!("agent {id} {name:?}: invalid enrollment time"))
+                })?;
+                Ok(AgentInfo {
+                    id,
+                    name,
+                    enrolled_at,
+                })
+            })
+            .collect()
+    }
 }
 
 /// The form in which agents know their id.
@@ -143,7 +172,7 @@ mod tests {
     use gosentra_proto::enroll::EnrollError;
 
     use crate::testutil::{NOW, seal, store, token};
-    use crate::{Store, StoreError};
+    use crate::{AgentInfo, Store, StoreError};
 
     #[tokio::test]
     async fn token_enrolls_exactly_once() {
@@ -351,6 +380,24 @@ mod tests {
             store.load_agents(&seal()).await,
             Err(StoreError::Corrupt(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn agents_are_listed_without_the_master_key() {
+        let (_dir, _path, store) = store().await;
+        for name in ["web02", "web01"] {
+            let text = token(&store, None).await;
+            store.enroll(&seal(), Some(&text), name, NOW).await.unwrap();
+        }
+        let info = |id: &str, name: &str| AgentInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            enrolled_at: NOW,
+        };
+        assert_eq!(
+            store.list_agents().await.unwrap(),
+            [info("001", "web02"), info("002", "web01")]
+        );
     }
 
     #[tokio::test]

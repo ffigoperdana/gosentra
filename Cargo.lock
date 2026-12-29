@@ -791,18 +791,20 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "gosentra-proto",
+ "gosentra-store",
  "hex",
  "rand",
  "rcgen",
  "regex",
  "rustls",
- "subtle",
  "tempfile",
  "thiserror",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -830,6 +832,7 @@ dependencies = [
  "clap",
  "gosentra-ingest",
  "gosentra-proto",
+ "gosentra-store",
  "serde",
  "serde_json",
  "tempfile",

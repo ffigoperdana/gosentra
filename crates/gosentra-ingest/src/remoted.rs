@@ -31,7 +31,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use crate::keystore::KeyStore;
+use crate::directory::{Agent, AgentDirectory};
 
 const PING: &[u8] = b"#ping";
 const PONG: &[u8] = b"#pong";
@@ -111,7 +111,7 @@ impl Remoted {
     /// has returned and all events are taken.
     pub async fn bind(
         cfg: RemotedConfig,
-        keys: Arc<KeyStore>,
+        agents: Arc<AgentDirectory>,
     ) -> io::Result<(Remoted, mpsc::Receiver<IngestEvent>)> {
         if let Some(dir) = &cfg.dump_frames_dir {
             fs::create_dir_all(dir)?;
@@ -122,7 +122,7 @@ impl Remoted {
             local_addr: listener.local_addr()?,
             listener,
             service: Arc::new(Service {
-                keys,
+                agents,
                 registry: Arc::default(),
                 events,
                 probe_rsync_no_data: cfg.probe_rsync_no_data,
@@ -241,7 +241,8 @@ impl Registry {
 #[derive(Clone)]
 struct Session {
     outbound: mpsc::Sender<Outbound>,
-    /// Ends the session, whatever it is waiting for.
+    /// Ends the session, whatever it is waiting for. Revoking the agent cancels
+    /// it as well.
     close: CancellationToken,
     /// Set when a newer connection of the same agent takes over.
     superseded: CancellationToken,
@@ -316,14 +317,13 @@ impl SessionError {
 
 /// A decrypted and verified message.
 struct Message {
-    agent_id: String,
-    key: DerivedKey,
+    agent: Arc<Agent>,
     payload: Vec<u8>,
 }
 
 /// What every connection needs.
 struct Service {
-    keys: Arc<KeyStore>,
+    agents: Arc<AgentDirectory>,
     registry: Arc<Registry>,
     events: mpsc::Sender<IngestEvent>,
     probe_rsync_no_data: bool,
@@ -347,36 +347,34 @@ impl Service {
             Some(Err(_)) => return Err(SessionError::Timeout),
             None => None,
         };
-        let Some(Message {
-            agent_id,
-            key,
-            payload,
-        }) = first
-        else {
+        let Some(Message { agent, payload }) = first else {
             return Ok(());
         };
+        let agent_id = &*agent.id;
 
         let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
         let session = Session {
             outbound,
-            close: shutdown.child_token(),
+            close: agent.revoked.child_token(),
             superseded: CancellationToken::new(),
         };
-        if !self.register(&agent_id, &session, peer).await {
+        if !self.register(agent_id, &session, peer, shutdown).await {
             return Ok(());
         }
-        let writer = tokio::spawn(run_writer(writer, queue, key, session.close.clone()));
+        let writer = run_writer(writer, queue, agent.clone(), session.close.clone());
+        let writer = tokio::spawn(writer);
         // A guard, so that the writer also stops if handling a message panics.
         let close_on_exit = session.close.clone().drop_guard();
-        let messages = self.handle_messages(&mut frames, &session, &agent_id, payload);
-        let result = session.close.run_until_cancelled(messages).await;
+        let messages = self.handle_messages(&mut frames, &session, &agent, payload);
+        let messages = session.close.run_until_cancelled(messages);
+        let result = shutdown.run_until_cancelled(messages).await.flatten();
 
         // Both halves are dropped first, so that the connection closes at once
         // even if reporting the disconnect has to wait.
         drop(close_on_exit);
         let _ = writer.await;
         drop(frames);
-        self.unregister(&agent_id, &session, shutdown).await;
+        self.unregister(agent_id, &session, shutdown).await;
         tracing::info!(%peer, ?agent_id, "agent session ended");
         result.unwrap_or(Ok(()))
     }
@@ -404,55 +402,65 @@ impl Service {
         &self,
         frames: &mut FrameReader,
         session: &Session,
-        agent_id: &str,
+        agent: &Arc<Agent>,
         first: Vec<u8>,
     ) -> Result<(), SessionError> {
-        self.handle(session, agent_id, &first).await?;
+        self.handle(session, &agent.id, &first).await?;
         while let Some(frame) = frames.next().await? {
             if frame == PING {
                 session.queue(Outbound::Pong).await?;
             } else {
-                let message = self.open(&frame, Some(agent_id)).await?;
-                self.handle(session, agent_id, &message.payload).await?;
+                let message = self.open(&frame, Some(agent)).await?;
+                self.handle(session, &agent.id, &message.payload).await?;
             }
         }
         Ok(())
     }
 
     /// Decrypts and verifies a message. If the connection is already bound to
-    /// an agent id, the message must carry that id.
-    async fn open(&self, frame: &[u8], bound_to: Option<&str>) -> Result<Message, SessionError> {
+    /// an agent, the message must carry the id of that agent.
+    async fn open(
+        &self,
+        frame: &[u8],
+        bound_to: Option<&Arc<Agent>>,
+    ) -> Result<Message, SessionError> {
         let (agent_id, body) = split_agent_id(frame)?;
-        let agent_id = agent_id.ok_or(SessionError::MissingAgentId)?.to_owned();
-        if bound_to.is_some_and(|bound| bound != agent_id) {
-            return Err(SessionError::AgentIdChanged(agent_id));
-        }
-        // Looked up for each message, so that replacing a key cuts the agent off.
-        let Some(key) = self.keys.get(&agent_id) else {
-            return Err(SessionError::UnknownAgent(agent_id));
+        let agent_id = agent_id.ok_or(SessionError::MissingAgentId)?;
+        let agent = match bound_to {
+            Some(agent) if *agent.id == *agent_id => agent.clone(),
+            Some(_) => return Err(SessionError::AgentIdChanged(agent_id.to_owned())),
+            None => self
+                .agents
+                .get(agent_id)
+                .ok_or_else(|| SessionError::UnknownAgent(agent_id.to_owned()))?,
         };
-        let key = key.derived();
-        let payload = match decode(body, &key) {
-            Ok(decoded) => decoded.payload,
-            Err(source) => return Err(SessionError::Undecodable { agent_id, source }),
-        };
+        let decoded = decode(body, &agent.key).map_err(|source| SessionError::Undecodable {
+            agent_id: agent_id.to_owned(),
+            source,
+        })?;
         if let Some(dump) = &self.dump {
-            dump.store(&agent_id, frame).await;
+            dump.store(agent_id, frame).await;
         }
         Ok(Message {
-            agent_id,
-            key,
-            payload,
+            agent,
+            payload: decoded.payload,
         })
     }
 
     /// Makes `session` the agent's current one, closing any older one. Returns
-    /// `false` if a newer connection takes over first or the server is stopping.
+    /// `false` if a newer connection takes over first, the agent is revoked or
+    /// the server is stopping.
     ///
     /// Here and in [`Service::unregister`], room in the event channel is
     /// reserved first. The registry change and the event are then one step
     /// under the registry lock, so events arrive in the order of the changes.
-    async fn register(&self, agent_id: &str, session: &Session, peer: SocketAddr) -> bool {
+    async fn register(
+        &self,
+        agent_id: &str,
+        session: &Session,
+        peer: SocketAddr,
+        shutdown: &CancellationToken,
+    ) -> bool {
         {
             // Older connections close right away, however long the wait below
             // takes. The entry of a current one is overwritten afterwards.
@@ -468,7 +476,7 @@ impl Service {
             }
         }
         let room = session.close.run_until_cancelled(self.events.reserve());
-        let room = room.await;
+        let room = shutdown.run_until_cancelled(room).await.flatten();
 
         let mut sessions = self.registry.lock();
         let is_newest = sessions
@@ -643,11 +651,11 @@ impl FrameReader {
 async fn run_writer(
     stream: OwnedWriteHalf,
     queue: mpsc::Receiver<Outbound>,
-    key: DerivedKey,
+    agent: Arc<Agent>,
     close: CancellationToken,
 ) {
     let _close_on_exit = close.clone().drop_guard();
-    let written = close.run_until_cancelled(write_messages(stream, queue, &key));
+    let written = close.run_until_cancelled(write_messages(stream, queue, &agent.key));
     if let Some(Err(err)) = written.await {
         tracing::debug!(error = ?err, "writing to agent failed");
     }
@@ -729,6 +737,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+    use crate::directory::tests::directory;
 
     fn session() -> Session {
         Session {
@@ -740,12 +749,12 @@ mod tests {
 
     /// Polls by hand to replace a session after it got room in the event
     /// channel, but before it could use that room.
-    #[test]
-    fn replaced_waiting_session_emits_nothing() {
-        let dir = tempfile::tempdir().unwrap();
+    #[tokio::test]
+    async fn replaced_waiting_session_emits_nothing() {
+        let (_dir, _store, agents) = directory().await;
         let (events, mut receiver) = mpsc::channel(1);
         let service = Service {
-            keys: Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap()),
+            agents: Arc::new(agents),
             registry: Arc::default(),
             events,
             probe_rsync_no_data: false,
@@ -757,9 +766,10 @@ mod tests {
             peer: peer(port),
         };
         let (first, second, third) = (session(), session(), session());
-        let mut first = pin!(service.register("001", &first, peer(1)));
-        let mut second = pin!(service.register("001", &second, peer(2)));
-        let mut third = pin!(service.register("001", &third, peer(3)));
+        let shutdown = CancellationToken::new();
+        let mut first = pin!(service.register("001", &first, peer(1), &shutdown));
+        let mut second = pin!(service.register("001", &second, peer(2), &shutdown));
+        let mut third = pin!(service.register("001", &third, peer(3), &shutdown));
         let mut cx = Context::from_waker(Waker::noop());
 
         assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(true));

@@ -1,10 +1,11 @@
-//! Network-facing ingest services: agent key store, enrollment server and
+//! Network-facing ingest services: agent directory, enrollment server and
 //! secure message server.
 
 pub mod authd;
-pub mod keystore;
+pub mod directory;
+mod fsutil;
 pub mod remoted;
 
 pub use authd::{Authd, AuthdConfig};
-pub use keystore::KeyStore;
+pub use directory::{Agent, AgentDirectory};
 pub use remoted::{IngestEvent, Remoted, RemotedConfig, RemotedHandle, SendError};

@@ -34,11 +34,21 @@ try {
     Assert-LastExitCode 'docker compose down'
     if (Test-Path $out) { Remove-Item $out -Recurse -Force -ErrorAction Stop }
     New-Item -ItemType Directory $out -ErrorAction Stop | Out-Null
-    # The password of this throwaway setup, the same as in agent/entrypoint.sh.
-    [IO.File]::WriteAllText((Join-Path $out 'enroll.pass'), "test-pass`n")
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $masterKey = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    [IO.File]::WriteAllText((Join-Path $out 'master.key'), "$masterKey`n")
 
     docker build -t gosentra:dev $root
     Assert-LastExitCode 'docker build'
+    docker @compose up -d gosentra
+    Assert-LastExitCode 'starting gosentra'
+    # A second process next to the running server, as for an operator. Without -T
+    # the notes on stderr would end up in the output as well.
+    $token = docker @compose run --rm -T gosentra token create --data-dir=/data
+    Assert-LastExitCode 'gosentra token create'
+    if ("$token" -cnotmatch '^[A-Za-z0-9]{32}$') { throw 'gosentra token create did not print a token alone' }
+    [IO.File]::WriteAllText((Join-Path $out 'enroll.token'), "$token`n")
     docker @compose up --build -d
     Assert-LastExitCode 'docker compose up'
 
@@ -55,7 +65,10 @@ try {
     # a failed run.
     docker @compose logs --no-log-prefix runner
     Save-Log 'compose.log' {
-        docker @compose logs --no-color | Out-File (Join-Path $out 'compose.log') -Encoding utf8
+        # gosentra logs to stderr, and so does `docker compose logs` with its
+        # lines. PowerShell makes error records of them; "$_" is their text.
+        docker @compose logs --no-color 2>&1 | ForEach-Object { "$_" } |
+            Out-File (Join-Path $out 'compose.log') -Encoding utf8
     }
     Save-Log 'ossec.log' {
         docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log')

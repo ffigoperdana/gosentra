@@ -7,7 +7,7 @@ mod error;
 mod seal;
 mod tokens;
 
-pub use agents::StoredAgent;
+pub use agents::{AgentInfo, StoredAgent};
 pub use db::Store;
 pub use error::StoreError;
 pub use seal::KeySeal;

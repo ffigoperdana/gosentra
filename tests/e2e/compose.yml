@@ -10,14 +10,16 @@ services:
     command:
       - serve
       - --data-dir=/data
+      - --master-key-file=/run/master.key
       - --spike-api-addr=0.0.0.0:8440
-      - --enroll-password-file=/run/enroll.pass
       - --probe-rsync-no-data
       - --dump-frames-dir=/out/frames
     volumes:
-      - ./.out/enroll.pass:/run/enroll.pass:ro
+      - ./.out/master.key:/run/master.key:ro
       - ./.out:/out
-      - ./.out/data:/data
+      # A volume, because SQLite shares memory between processes through a file
+      # next to the database, which a directory of a Windows host may not support.
+      - data:/data
 
   agent:
     build: ./agent
@@ -25,6 +27,7 @@ services:
     cap_add: [NET_ADMIN]
     depends_on: [gosentra]
     volumes:
+      - ./.out/enroll.token:/run/enroll.token:ro
       - testlogs:/var/log/test
       - ossec-logs:/var/ossec/logs
 
@@ -36,5 +39,6 @@ services:
       - ossec-logs:/ossec-logs:ro
 
 volumes:
+  data:
   testlogs:
   ossec-logs:

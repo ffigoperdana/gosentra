@@ -3,17 +3,15 @@ mod common;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
-use common::FakeAgent;
-use gosentra_ingest::{IngestEvent, KeyStore, Remoted, RemotedConfig, RemotedHandle, SendError};
+use common::{FakeAgent, TestDirectory};
+use gosentra_ingest::{IngestEvent, Remoted, RemotedConfig, RemotedHandle, SendError};
 use gosentra_proto::frame::write_frame;
 use gosentra_proto::keys::AgentKey;
 use gosentra_proto::secure::{MAX_PAYLOAD, encode};
 use rand::Rng;
-use tempfile::TempDir;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -34,12 +32,11 @@ struct Server {
     addr: SocketAddr,
     /// The key of `web01`, id `001`.
     key: AgentKey,
-    keys: Arc<KeyStore>,
+    directory: TestDirectory,
     handle: RemotedHandle,
     events: Receiver<IngestEvent>,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
-    _dir: TempDir,
 }
 
 async fn start() -> Server {
@@ -47,9 +44,8 @@ async fn start() -> Server {
 }
 
 async fn start_with(adjust: impl FnOnce(&mut RemotedConfig)) -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let keys = Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap());
-    let key = keys.enroll("web01").unwrap();
+    let directory = TestDirectory::new().await;
+    let key = directory.enroll("web01").await;
     let mut cfg = RemotedConfig {
         addr: "127.0.0.1:0".parse().unwrap(),
         probe_rsync_no_data: false,
@@ -57,17 +53,16 @@ async fn start_with(adjust: impl FnOnce(&mut RemotedConfig)) -> Server {
         dump_frames_dir: None,
     };
     adjust(&mut cfg);
-    let (remoted, events) = Remoted::bind(cfg, keys.clone()).await.unwrap();
+    let (remoted, events) = Remoted::bind(cfg, directory.agents.clone()).await.unwrap();
     let shutdown = CancellationToken::new();
     Server {
         addr: remoted.local_addr(),
         key,
-        keys,
+        directory,
         handle: remoted.handle(),
         events,
         task: tokio::spawn(remoted.run(shutdown.clone())),
         shutdown,
-        _dir: dir,
     }
 }
 
@@ -351,7 +346,7 @@ async fn reconnects_never_leave_a_live_agent_offline() {
 #[tokio::test]
 async fn second_agent_id_closes_the_connection() {
     let mut server = start().await;
-    let other_key = server.keys.enroll("web02").unwrap();
+    let other_key = server.directory.enroll("web02").await;
     let mut other = FakeAgent::connect(server.addr, other_key).await;
     let mut agent = server.start_agent().await;
 
@@ -364,15 +359,45 @@ async fn second_agent_id_closes_the_connection() {
 }
 
 #[tokio::test]
-async fn replaced_key_cuts_off_a_connected_agent() {
+async fn replacing_an_agent_ends_its_session() {
     let mut server = start().await;
-    let mut agent = server.start_agent().await;
-    server.keys.enroll("web01").unwrap();
+    let mut old = server.start_agent().await;
+    let new_key = server.directory.enroll("web01").await;
 
-    agent.send(LOG).await;
-    assert_eq!(agent.recv().await, None);
-    assert_eq!(server.next_event().await, connected(&agent));
+    assert_eq!(
+        server.handle.send("001", b"hi".to_vec()),
+        Err(SendError::NotConnected)
+    );
+    // The old agent sends nothing, and is still cut off.
+    assert_eq!(old.recv().await, None);
+    assert_eq!(server.next_event().await, connected(&old));
     assert_eq!(server.next_event().await, disconnected());
+
+    let mut old = server.connect().await;
+    old.send(STARTUP).await;
+    assert_eq!(old.recv().await, None);
+    server.assert_no_event();
+
+    let mut new = FakeAgent::connect(server.addr, new_key).await;
+    new.send(STARTUP).await;
+    assert_eq!(new.recv().await.as_deref(), Some(ACK));
+    assert_eq!(server.handle.connected(), ["002"]);
+}
+
+#[tokio::test]
+async fn replacing_an_agent_closes_a_connection_waiting_to_register() {
+    let mut server = start_with(|cfg| cfg.event_buffer = 1).await;
+    // Its `Connected` fills the channel, so no later connection can register.
+    let first = server.start_agent().await;
+    let key = server.directory.enroll("web02").await;
+    let mut waiting = FakeAgent::connect(server.addr, key).await;
+    waiting.send(STARTUP).await;
+    assert_silent(&mut waiting).await;
+
+    server.directory.enroll("web02").await;
+    assert_eq!(waiting.recv().await, None);
+    assert_eq!(server.next_event().await, connected(&first));
+    server.assert_no_event();
 }
 
 #[tokio::test]

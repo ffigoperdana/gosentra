@@ -8,7 +8,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gosentra_ingest::{IngestEvent, KeyStore, RemotedHandle, SendError};
+use gosentra_ingest::{AgentDirectory, IngestEvent, RemotedHandle, SendError};
 use gosentra_proto::ar::execd_message;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -30,7 +30,7 @@ pub const MAX_COMPONENT_LEN: usize = 64;
 #[derive(Clone)]
 pub struct SpikeState {
     handle: RemotedHandle,
-    keys: Arc<KeyStore>,
+    agents: Arc<AgentDirectory>,
     observed: Arc<Mutex<Observed>>,
 }
 
@@ -60,10 +60,10 @@ struct StoredEvent {
 }
 
 impl SpikeState {
-    pub fn new(handle: RemotedHandle, keys: Arc<KeyStore>) -> SpikeState {
+    pub fn new(handle: RemotedHandle, agents: Arc<AgentDirectory>) -> SpikeState {
         SpikeState {
             handle,
-            keys,
+            agents,
             observed: Arc::default(),
         }
     }
@@ -150,15 +150,16 @@ struct AgentView {
 
 /// Every enrolled agent, whether or not it has connected.
 async fn agents(State(state): State<SpikeState>) -> Json<Vec<AgentView>> {
-    let keys = state.keys.list();
+    let enrolled = state.agents.list();
     let observed = state.lock();
-    let views = keys
+    let views = enrolled
         .into_iter()
-        .map(|key| {
-            let agent = observed.agents.get(&key.id).cloned().unwrap_or_default();
+        .map(|enrolled| {
+            let agent = observed.agents.get(&*enrolled.id);
+            let agent = agent.cloned().unwrap_or_default();
             AgentView {
-                id: key.id,
-                name: key.name,
+                id: enrolled.id.to_string(),
+                name: enrolled.name.to_string(),
                 connected: agent.connected,
                 // Only fails for years that do not fit four digits.
                 last_keepalive: agent.last_keepalive.and_then(|t| t.format(&Rfc3339).ok()),
@@ -265,8 +266,9 @@ mod tests {
     use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode, header};
-    use gosentra_ingest::{IngestEvent, KeyStore, Remoted, RemotedConfig};
+    use gosentra_ingest::{AgentDirectory, IngestEvent, Remoted, RemotedConfig};
     use gosentra_proto::control::Keepalive;
+    use gosentra_store::{KeySeal, Store};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use tower::ServiceExt;
@@ -275,7 +277,8 @@ mod tests {
 
     struct Fixture {
         _dir: TempDir,
-        keys: Arc<KeyStore>,
+        store: Store,
+        agents: Arc<AgentDirectory>,
         state: SpikeState,
     }
 
@@ -283,20 +286,33 @@ mod tests {
         /// State around a bound server that no agent connects to.
         async fn new() -> Fixture {
             let dir = tempfile::tempdir().unwrap();
-            let keys = Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap());
+            let store = Store::open(&dir.path().join("gosentra.db")).await.unwrap();
+            let seal = KeySeal::from_hex(&"a1".repeat(32)).unwrap();
+            let agents = AgentDirectory::load(store.clone(), seal).await.unwrap();
+            let agents = Arc::new(agents);
             let cfg = RemotedConfig {
                 addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                 probe_rsync_no_data: false,
                 event_buffer: 16,
                 dump_frames_dir: None,
             };
-            let (remoted, _events) = Remoted::bind(cfg, keys.clone()).await.unwrap();
-            let state = SpikeState::new(remoted.handle(), keys.clone());
+            let (remoted, _events) = Remoted::bind(cfg, agents.clone()).await.unwrap();
+            let state = SpikeState::new(remoted.handle(), agents.clone());
             Fixture {
                 _dir: dir,
-                keys,
+                store,
+                agents,
                 state,
             }
+        }
+
+        async fn enroll(&self, name: &str) {
+            let ttl = std::time::Duration::from_secs(3600);
+            let new = self
+                .store
+                .create_token(None, ttl, OffsetDateTime::now_utc());
+            let token = new.await.unwrap().token;
+            self.agents.enroll(Some(&token), name).await.unwrap();
         }
 
         fn router(&self) -> Router {
@@ -352,7 +368,7 @@ mod tests {
     #[tokio::test]
     async fn agents_lists_enrolled_but_disconnected() {
         let fixture = Fixture::new().await;
-        fixture.keys.enroll("web01").unwrap();
+        fixture.enroll("web01").await;
 
         assert_eq!(
             fixture.get_json("/spike/agents").await,
@@ -371,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn apply_updates_agent_and_events() {
         let fixture = Fixture::new().await;
-        fixture.keys.enroll("web01").unwrap();
+        fixture.enroll("web01").await;
         let agent_id = || "001".to_owned();
 
         fixture.state.apply(IngestEvent::Connected {
@@ -455,7 +471,7 @@ mod tests {
     #[tokio::test]
     async fn state_rows_are_bounded() {
         let fixture = Fixture::new().await;
-        fixture.keys.enroll("web01").unwrap();
+        fixture.enroll("web01").await;
         let state_row = |component: String| {
             fixture.state.apply(IngestEvent::RsyncState {
                 agent_id: "001".to_owned(),

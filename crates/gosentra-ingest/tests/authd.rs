@@ -1,20 +1,28 @@
+mod common;
+
+use std::fs::{self, File};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gosentra_ingest::{Authd, AuthdConfig, KeyStore};
+use common::{TestDirectory, seal};
+use gosentra_ingest::{Authd, AuthdConfig};
 use regex::Regex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+use rustls::{
+    ClientConfig, DEFAULT_VERSIONS, DigitallySignedStruct, ProtocolVersion, SignatureScheme,
+    SupportedProtocolVersion,
+};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tokio_util::sync::CancellationToken;
 
 const BAD_PASSWORD: &str = "ERROR: Invalid password. Unable to add agent";
@@ -70,24 +78,23 @@ impl ServerCertVerifier for AcceptAny {
 
 struct Server {
     addr: SocketAddr,
-    keys: Arc<KeyStore>,
+    directory: TestDirectory,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
-    _dir: TempDir,
+    _tls_dir: TempDir,
 }
 
-fn config(password: Option<&str>, tls_dir: &Path) -> AuthdConfig {
+fn config(tls_dir: &Path) -> AuthdConfig {
     AuthdConfig {
         addr: "127.0.0.1:0".parse().unwrap(),
-        password: password.map(str::to_owned),
         tls_dir: tls_dir.to_path_buf(),
     }
 }
 
-async fn start(password: Option<&str>) -> Server {
-    let dir = tempfile::tempdir().unwrap();
-    let keys = Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap());
-    let authd = Authd::bind(config(password, &dir.path().join("tls")), keys.clone())
+async fn start() -> Server {
+    let directory = TestDirectory::new().await;
+    let tls_dir = tempfile::tempdir().unwrap();
+    let authd = Authd::bind(config(tls_dir.path()), directory.agents.clone())
         .await
         .unwrap();
     let addr = authd.local_addr();
@@ -95,28 +102,49 @@ async fn start(password: Option<&str>) -> Server {
     let task = tokio::spawn(authd.run(shutdown.clone()));
     Server {
         addr,
-        keys,
+        directory,
         shutdown,
         task,
-        _dir: dir,
+        _tls_dir: tls_dir,
     }
 }
 
-/// Writes `request` and returns everything the server sends until EOF.
-async fn ask(addr: SocketAddr, request: &[u8]) -> String {
+impl Server {
+    /// The names of the agents in memory.
+    fn names(&self) -> Vec<String> {
+        let agents = self.directory.agents.list();
+        agents.iter().map(|agent| agent.name.to_string()).collect()
+    }
+
+    /// The names of the agents in the database.
+    async fn stored_names(&self) -> Vec<String> {
+        let agents = self.directory.store.load_agents(&seal()).await.unwrap();
+        agents.into_iter().map(|agent| agent.key.name).collect()
+    }
+}
+
+/// Connects like a stock agent, but with the given TLS versions.
+async fn connect(
+    addr: SocketAddr,
+    versions: &[&'static SupportedProtocolVersion],
+) -> TlsStream<TcpStream> {
     #[expect(deprecated)] // As in the server: `ring` has no post-quantum groups.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
         .with_no_client_auth();
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let mut tls = TlsConnector::from(Arc::new(config))
+    TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Writes `request` and returns everything the server sends until EOF.
+async fn exchange(mut tls: TlsStream<TcpStream>, request: &[u8]) -> String {
     // The server may close before an oversized request is fully sent.
     let _ = tls.write_all(request).await;
     let _ = tls.flush().await;
@@ -127,107 +155,232 @@ async fn ask(addr: SocketAddr, request: &[u8]) -> String {
     String::from_utf8(response).unwrap()
 }
 
+async fn ask(addr: SocketAddr, request: &[u8]) -> String {
+    exchange(connect(addr, DEFAULT_VERSIONS).await, request).await
+}
+
+/// What a stock agent sends to enroll as `name`.
+fn request(token: &str, name: &str) -> Vec<u8> {
+    format!("OSSEC PASS: {token} OSSEC A:'{name}' V:'v4.14.12'\n").into_bytes()
+}
+
 #[tokio::test]
-async fn enrolls_and_persists() {
-    let server = start(Some("test-pass")).await;
-    let response = ask(
-        server.addr,
-        b"OSSEC PASS: test-pass OSSEC A:'web01' V:'v4.14.12'\n",
-    )
-    .await;
+async fn enrolls_with_token() {
+    let server = start().await;
+    let token = server.directory.token(None).await;
+    let response = ask(server.addr, &request(&token, "web01")).await;
 
     let expected = Regex::new(r"^OSSEC K:'001 web01 any [0-9a-f]{64}'$").unwrap();
     assert!(expected.is_match(&response), "unexpected response");
-    assert!(server.keys.get("001").is_some());
+    assert!(server.directory.agents.get("001").is_some());
+    assert_eq!(server.stored_names().await, ["web01"]);
 }
 
 #[tokio::test]
-async fn rejects_wrong_password() {
-    let server = start(Some("test-pass")).await;
-    let response = ask(server.addr, b"OSSEC PASS: nope OSSEC A:'web01'\n").await;
-    assert_eq!(response, BAD_PASSWORD);
-    assert!(server.keys.list().is_empty());
+async fn enrolls_over_tls_1_2() {
+    let server = start().await;
+    let token = server.directory.token(None).await;
+    let tls = connect(server.addr, &[&rustls::version::TLS12]).await;
+    let version = tls.get_ref().1.protocol_version();
+    assert_eq!(version, Some(ProtocolVersion::TLSv1_2));
+
+    let response = exchange(tls, &request(&token, "web01")).await;
+    assert!(response.starts_with("OSSEC K:'001 web01 any "));
 }
 
 #[tokio::test]
-async fn rejects_missing_password_when_required() {
-    let server = start(Some("test-pass")).await;
-    let response = ask(server.addr, b"OSSEC A:'web01'\n").await;
-    assert_eq!(response, BAD_PASSWORD);
-    assert!(server.keys.list().is_empty());
-}
-
-#[tokio::test]
-async fn bind_rejects_unusable_password() {
-    let dir = tempfile::tempdir().unwrap();
-    let keys = Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap());
-
-    // Empty would admit anyone; with a space it could never match.
-    for password in ["", "two words"] {
-        let cfg = config(Some(password), &dir.path().join("tls"));
-        let err = Authd::bind(cfg, keys.clone())
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("bind accepted {password:?}"));
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+async fn refuses_without_token() {
+    let server = start().await;
+    // A valid token exists, but the peer does not know it.
+    server.directory.token(None).await;
+    for request in [&b"OSSEC A:'web01'\n"[..], &request("guessed", "web01")] {
+        assert_eq!(ask(server.addr, request).await, BAD_PASSWORD);
     }
+    assert!(server.names().is_empty());
 }
 
 #[tokio::test]
-async fn allows_no_password_when_not_configured() {
-    let server = start(None).await;
-    let response = ask(server.addr, b"OSSEC A:'web01'\n").await;
-    assert!(response.starts_with("OSSEC K:'"));
+async fn refuses_used_token() {
+    let server = start().await;
+    let token = server.directory.token(None).await;
+    let first = ask(server.addr, &request(&token, "web01")).await;
+    assert!(first.starts_with("OSSEC K:'"));
+
+    let second = ask(server.addr, &request(&token, "web02")).await;
+    assert_eq!(second, BAD_PASSWORD);
+    assert_eq!(server.names(), ["web01"]);
+}
+
+#[tokio::test]
+async fn refuses_a_name_in_use() {
+    let server = start().await;
+    server.directory.enroll("web01").await;
+    let token = server.directory.token(None).await;
+    assert_eq!(
+        ask(server.addr, &request(&token, "web01")).await,
+        "ERROR: Duplicate agent name: web01. Unable to add agent"
+    );
+    assert!(server.directory.agents.get("001").is_some());
 }
 
 #[tokio::test]
 async fn rejects_invalid_name() {
-    let server = start(None).await;
-    let response = ask(server.addr, b"OSSEC A:'bad name'\n").await;
+    let server = start().await;
+    let token = server.directory.token(None).await;
     assert_eq!(
-        response,
+        ask(server.addr, &request(&token, "bad name")).await,
         "ERROR: Invalid agent name: bad name. Unable to add agent"
     );
-    assert!(server.keys.list().is_empty());
+    assert!(server.names().is_empty());
+}
+
+/// The tasks of this test run on its own thread, so its subscriber sees them.
+#[tokio::test]
+async fn refusal_is_logged_without_the_token() {
+    // `tracing` remembers whether anyone listens to a log line. As long as there
+    // is only one subscriber, it asks the thread that gets there first, which
+    // may run another test. With two it asks both.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(Arc::new(File::create(&log).unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let server = start().await;
+    let used = server.directory.token(None).await;
+    ask(server.addr, &request(&used, "web01")).await;
+    let named = server.directory.token(Some("web02")).await;
+    let plain = server.directory.token(None).await;
+    for (token, name) in [
+        (used.as_str(), "web03"),
+        (&named, "web03"),
+        (&plain, "web01"),
+        (&plain, "bad name"),
+        (&plain, "web03' junk"),
+        ("guessed-token", "web03"),
+    ] {
+        let response = ask(server.addr, &request(token, name)).await;
+        assert!(response.starts_with("ERROR:"), "{response}");
+    }
+
+    let log = fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches("enrollment refused").count(), 6, "{log}");
+    for token in [&used, &named, &plain, "guessed-token"] {
+        assert!(!log.contains(token));
+    }
 }
 
 #[tokio::test]
 async fn closes_on_oversized_request() {
-    let server = start(None).await;
+    let server = start().await;
     let response = ask(server.addr, &[b'A'; 8192]).await;
     assert!(response.is_empty() || response.starts_with("ERROR:"));
-    assert!(server.keys.list().is_empty());
+    assert!(server.names().is_empty());
+}
+
+#[tokio::test]
+async fn keeps_serving_after_a_failed_connection() {
+    let server = start().await;
+    let mut plain = TcpStream::connect(server.addr).await.unwrap();
+    plain.write_all(b"this is not TLS\n").await.unwrap();
+    let mut answer = Vec::new();
+    let closed = timeout(Duration::from_secs(5), plain.read_to_end(&mut answer)).await;
+    assert!(closed.is_ok(), "server did not close the connection");
+
+    let token = server.directory.token(None).await;
+    let response = ask(server.addr, &request(&token, "web01")).await;
+    assert!(response.starts_with("OSSEC K:'"));
 }
 
 #[tokio::test]
 async fn reuses_tls_certificate() {
+    let directory = TestDirectory::new().await;
     let dir = tempfile::tempdir().unwrap();
-    let keys = Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap());
     let tls_dir = dir.path().join("tls");
 
-    let first = Authd::bind(config(None, &tls_dir), keys.clone())
+    let first = Authd::bind(config(&tls_dir), directory.agents.clone())
         .await
         .unwrap();
-    let cert = std::fs::read(tls_dir.join("authd.crt")).unwrap();
+    let cert = fs::read(tls_dir.join("authd.crt")).unwrap();
     drop(first);
-    Authd::bind(config(None, &tls_dir), keys).await.unwrap();
+    Authd::bind(config(&tls_dir), directory.agents.clone())
+        .await
+        .unwrap();
 
-    assert_eq!(std::fs::read(tls_dir.join("authd.crt")).unwrap(), cert);
+    assert_eq!(fs::read(tls_dir.join("authd.crt")).unwrap(), cert);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let metadata = std::fs::metadata(tls_dir.join("authd.key")).unwrap();
+        let metadata = fs::metadata(tls_dir.join("authd.key")).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     }
 }
 
 #[tokio::test]
+async fn refuses_to_start_with_half_a_certificate() {
+    let directory = TestDirectory::new().await;
+    for (present, missing) in [("authd.key", "authd.crt"), ("authd.crt", "authd.key")] {
+        let tls_dir = tempfile::tempdir().unwrap();
+        fs::write(tls_dir.path().join(present), "kept").unwrap();
+
+        let err = Authd::bind(config(tls_dir.path()), directory.agents.clone())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("bind accepted {present} alone"))
+            .to_string();
+        assert!(err.contains(missing), "{err}");
+        let kept = fs::read_to_string(tls_dir.path().join(present)).unwrap();
+        assert_eq!(kept, "kept");
+        assert!(!tls_dir.path().join(missing).exists());
+    }
+}
+
+#[tokio::test]
 async fn run_returns_promptly_on_cancel_with_idle_peer() {
-    let server = start(None).await;
+    let server = start().await;
     let _idle = TcpStream::connect(server.addr).await.unwrap();
     server.shutdown.cancel();
     timeout(Duration::from_secs(1), server.task)
         .await
         .expect("run did not return")
         .unwrap();
+}
+
+#[tokio::test]
+async fn cancel_ends_an_accepted_connection() {
+    let server = start().await;
+    // The handshake shows that the server has accepted the connection.
+    let mut idle = connect(server.addr, DEFAULT_VERSIONS).await;
+    server.shutdown.cancel();
+
+    let mut rest = Vec::new();
+    let closed = timeout(Duration::from_secs(1), idle.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "the connection is still open");
+    assert!(rest.is_empty());
+}
+
+/// Cancels at varying moments, some of them while the database commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_enrollment_leaves_memory_and_database_equal() {
+    for round in 0..60 {
+        let server = start().await;
+        let token = server.directory.token(None).await;
+        let mut tls = connect(server.addr, DEFAULT_VERSIONS).await;
+        tls.write_all(&request(&token, "web01")).await.unwrap();
+        tls.flush().await.unwrap();
+        sleep(Duration::from_micros(round * 50)).await;
+        server.shutdown.cancel();
+        let _ = tls.read_to_end(&mut Vec::new()).await;
+
+        let equal = async {
+            while server.names() != server.stored_names().await {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let equal = timeout(Duration::from_secs(2), equal).await;
+        assert!(equal.is_ok(), "round {round}: they stay different");
+    }
 }

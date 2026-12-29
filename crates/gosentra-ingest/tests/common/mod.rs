@@ -1,19 +1,63 @@
-//! A minimal agent for tests, built only on `gosentra-proto`.
+//! Shared by the test binaries, none of which uses all of it.
+#![allow(dead_code)]
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::BytesMut;
+use gosentra_ingest::AgentDirectory;
 use gosentra_proto::frame::{split_frame, write_frame};
 use gosentra_proto::keys::{AgentKey, DerivedKey};
 use gosentra_proto::secure::{Counters, Decoded, decode, encode};
+use gosentra_store::{KeySeal, Store};
+use tempfile::TempDir;
+use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub fn seal() -> KeySeal {
+    KeySeal::from_hex(&"a1".repeat(32)).unwrap()
+}
+
+/// An agent directory on a temporary database.
+pub struct TestDirectory {
+    pub agents: Arc<AgentDirectory>,
+    pub store: Store,
+    _dir: TempDir,
+}
+
+impl TestDirectory {
+    pub async fn new() -> TestDirectory {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("gosentra.db")).await.unwrap();
+        let agents = AgentDirectory::load(store.clone(), seal()).await.unwrap();
+        TestDirectory {
+            agents: Arc::new(agents),
+            store,
+            _dir: dir,
+        }
+    }
+
+    pub async fn token(&self, agent_name: Option<&str>) -> String {
+        let ttl = Duration::from_secs(3600);
+        let now = OffsetDateTime::now_utc();
+        let new = self.store.create_token(agent_name, ttl, now).await;
+        new.unwrap().token
+    }
+
+    /// Enrolls `name`, replacing the agent if it exists.
+    pub async fn enroll(&self, name: &str) -> AgentKey {
+        let token = self.token(Some(name)).await;
+        self.agents.enroll(Some(&token), name).await.unwrap()
+    }
+}
+
+/// A minimal agent, built only on `gosentra-proto`.
 pub struct FakeAgent {
     stream: TcpStream,
     buf: BytesMut,
