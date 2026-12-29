@@ -1,0 +1,14 @@
+name: gosentra-dev
+
+services:
+  dev:
+    build: ./dev
+    working_dir: /work
+    volumes:
+      - ..:/work
+      - cargo-registry:/usr/local/cargo/registry
+      - cargo-target:/work/target
+
+volumes:
+  cargo-registry:
+  cargo-target:

@@ -1,0 +1,8 @@
+/target
+/docs/reference/
+*.db
+*.db-wal
+*.db-shm
+/data/
+.env
+tests/e2e/.out/
