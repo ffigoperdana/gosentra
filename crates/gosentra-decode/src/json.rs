@@ -7,6 +7,7 @@ use std::net::IpAddr;
 
 use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -75,13 +76,14 @@ pub(crate) fn decode(line: &str) -> Option<Event> {
     })
 }
 
-/// The values of the known names in a JSON object. A name that appears again
-/// with another value has `None`, because nothing tells which one is true.
+/// The values of the known names in a JSON object. A name has `None` if its
+/// value is unreadable, or if it appears again with another value, because
+/// nothing tells which one is true.
 struct Object(BTreeMap<&'static str, Option<Value>>);
 
 impl Object {
     /// The value of the first of `names` that `read` can use. There is none if
-    /// any of the names has two values.
+    /// any of the names has `None`.
     fn first<'a, T>(&'a self, names: &[&str], read: impl Fn(&'a Value) -> Option<T>) -> Option<T> {
         let mut found = None;
         for value in names.iter().filter_map(|name| self.0.get(*name)) {
@@ -114,13 +116,13 @@ impl<'de> Visitor<'de> for ObjectVisitor {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             };
-            let value: Value = map.next_value()?;
+            let value = readable(map.next_value()?);
             match values.entry(name) {
                 Entry::Vacant(entry) => {
-                    entry.insert(Some(value));
+                    entry.insert(value);
                 }
                 Entry::Occupied(mut entry) => {
-                    if entry.get().as_ref() != Some(&value) {
+                    if *entry.get() != value {
                         entry.insert(None);
                     }
                 }
@@ -128,6 +130,12 @@ impl<'de> Visitor<'de> for ObjectVisitor {
         }
         Ok(Object(values))
     }
+}
+
+/// Reads a value on its own, so that one that serde_json cannot represent, such
+/// as half a surrogate pair, does not cost the whole line.
+fn readable(raw: &RawValue) -> Option<Value> {
+    serde_json::from_str(raw.get()).ok()
 }
 
 fn known_name(name: &str) -> Option<&'static str> {
@@ -401,15 +409,86 @@ mod tests {
         assert_eq!(event.peer_ip, Some([192, 0, 2, 1].into()));
     }
 
+    /// Values that are valid JSON, but that serde_json cannot represent.
+    fn unreadable_values() -> [String; 3] {
+        let nested = "[".repeat(10_000) + &"]".repeat(10_000);
+        [r#""/\ud800""#.to_owned(), "1e999".to_owned(), nested]
+    }
+
     #[test]
     fn odd_values_of_unknown_names_do_not_matter() {
-        let nested = "[".repeat(10_000) + &"]".repeat(10_000);
-        let read = [r#""\ud800""#, "1e999", &nested].map(|value| {
+        let read = unreadable_values().map(|value| {
             let line = format!(r#"{{"status":404,"x":{value},"url":"/x"}}"#);
             let event = Decoder::Json.decode(&line).event;
             (event.status_code, event.url)
         });
         assert_eq!(read, [(); 3].map(|()| (Some(404), Some("/x".to_owned()))));
+    }
+
+    #[test]
+    fn unreadable_values_empty_only_their_field() {
+        let read = |status: &str, remote_addr: &str, url: &str| {
+            let Decoded { event, parsed } = Decoder::Json.decode(&format!(
+                r#"{{"time":"2026-12-29T03:00:00Z","status":{status},"remote_addr":{remote_addr},"url":{url}}}"#
+            ));
+            (
+                parsed && event.time == Some(datetime!(2026-12-29 03:00 UTC)),
+                event.status_code,
+                event.peer_ip,
+                event.url,
+            )
+        };
+        let (ip, path) = (r#""203.0.113.7""#, r#""/x""#);
+        let read = unreadable_values().map(|value| {
+            [
+                read("404", ip, &value),
+                read(&value, ip, path),
+                read("404", &value, path),
+            ]
+        });
+
+        let (peer, url) = (Some([203, 0, 113, 7].into()), Some("/x".to_owned()));
+        let expected = [
+            (true, Some(404), peer, None),
+            (true, None, peer, url.clone()),
+            (true, Some(404), None, url),
+        ];
+        assert_eq!(read, [(); 3].map(|()| expected.clone()));
+    }
+
+    #[test]
+    fn nothing_replaces_an_unreadable_value() {
+        for value in unreadable_values() {
+            for line in [
+                format!(r#"{{"url":{value},"url":{value}}}"#),
+                format!(r#"{{"url":{value},"url":"/x"}}"#),
+                format!(r#"{{"url":"/x","url":{value}}}"#),
+                format!(r#"{{"url":{value},"path":"/x"}}"#),
+            ] {
+                assert_eq!(decode(&line).url, None);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_json_is_not_read() {
+        for line in [
+            r#"{"status":404,"url":"\q"}"#,
+            r#"{"status":404,"url":NaN}"#,
+            r#"{"status":404,"url":}"#,
+            "{\"status\":404,\"url\":\"\u{1}\"}",
+            r#"{"status":404,"\ud800":1}"#,
+        ] {
+            assert!(!Decoder::Json.decode(line).parsed, "{line}");
+        }
+    }
+
+    #[test]
+    fn objects_never_pass_for_an_address() {
+        // With the feature `raw_value`, which axum enables as well, serde_json
+        // reads an object with this key as a `Value` of the text in it.
+        let line = r#"{"remote_addr":{"$serde_json::private::RawValue":"\"192.0.2.66\""}}"#;
+        assert_eq!(Decoder::Json.decode(line).event.peer_ip, None);
     }
 
     #[test]
