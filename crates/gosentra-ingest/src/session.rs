@@ -5,9 +5,12 @@
 //! 2. *Waiting*. An agent has one session at a time, so the older one is asked
 //!    to end and drained first. Then the event queue must have room. Only now
 //!    does the agent get the reply to its first message. A stock agent without
-//!    it takes itself for offline and keeps its lines in its log files. A newer
-//!    connection makes this one close.
-//! 3. *Registered*: messages are read, checked, queued and answered.
+//!    it takes itself for offline. It then holds 1024 lines and loses, on its
+//!    own side, what its log files get beyond that. A newer connection makes
+//!    this one close.
+//! 3. *Registered*: messages are read, checked, queued and answered. Answers
+//!    wait until nothing is left to read, because one that comes too late can
+//!    destroy what the agent has sent, see [`wait_until_read`].
 //! 4. *Draining*, once a newer connection takes over, the server stops or
 //!    writing fails. Nothing is answered any more and the connection is closed
 //!    for writing, which makes the agent close it. What it has sent by then is
@@ -41,7 +44,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::time::{Instant, timeout};
+use tokio::time::{Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::counter::TxCounter;
@@ -58,6 +61,8 @@ const RSYNC_QUEUE: char = '5';
 
 /// Time a connection has to send its first valid message.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often the writer looks whether everything from the agent is read.
+const UNREAD_CHECK: Duration = Duration::from_millis(10);
 /// Bytes that may wait to be written to one agent.
 const OUTBOUND_BYTES: usize = 1 << 20;
 /// Counted for each of these messages on top of its payload.
@@ -687,7 +692,7 @@ impl Service {
                 self.count_dropped_event(reason);
             }
         }
-        if matches!(err, SessionError::DrainLimit)
+        if matches!(err, SessionError::DrainLimit | SessionError::Io(_))
             || err.is_unopened_message()
             || frames.finish().is_err()
         {
@@ -911,20 +916,40 @@ async fn write_messages(
 ) -> Result<(), SessionError> {
     let mut counter = TxCounter::new(agents, agent);
     let mut out = BytesMut::new();
-    while let Some(Queued { item, _room }) = queued.recv().await {
-        out.clear();
-        match item {
-            Outbound::Pong => write_frame(PONG, &mut out)?,
-            // Encoded here, so that the counters rise in the order of sending.
-            Outbound::Message(payload) => {
-                let counter = counter.next().await?;
-                let msg = encode(&payload, &agent.key, counter, rand::random())?;
-                write_frame(&msg, &mut out)?;
+    while let Some(first) = queued.recv().await {
+        wait_until_read(stream.as_ref()).await;
+        let mut next = Some(first);
+        while let Some(Queued { item, _room }) = next {
+            out.clear();
+            match item {
+                Outbound::Pong => write_frame(PONG, &mut out)?,
+                // Encoded here, so that the counters rise in the order of sending.
+                Outbound::Message(payload) => {
+                    let counter = counter.next().await?;
+                    let msg = encode(&payload, &agent.key, counter, rand::random())?;
+                    write_frame(&msg, &mut out)?;
+                }
             }
+            stream.write_all(&out).await?;
+            next = queued.try_recv().ok();
         }
-        stream.write_all(&out).await?;
     }
     Ok(())
+}
+
+/// Waits until the session has read everything that the agent has sent.
+///
+/// An agent that got no answer for too long has closed the connection, which
+/// shows only after its last byte. Its system still delivers what it had no
+/// room for here, but answers a write with a reset and throws the rest away.
+async fn wait_until_read(stream: &TcpStream) {
+    let mut checks = 0;
+    // Twice, because more may be on its way once there is room again.
+    while checks < 2 {
+        let unread = timeout(Duration::ZERO, stream.peek(&mut [0])).await;
+        checks = if unread.is_ok() { 0 } else { checks + 1 };
+        sleep(UNREAD_CHECK).await;
+    }
 }
 
 #[cfg(test)]

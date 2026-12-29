@@ -588,32 +588,53 @@ async fn lines_survive_a_reset_connection() {
     server.assert_no_event();
 }
 
-/// As a stock agent does when it could not send for 30 seconds.
+/// A stock agent does this when it could not send for 30 seconds.
 #[tokio::test]
 async fn message_cut_off_by_the_end_of_the_connection_counts_as_lost() {
-    for (is_reset, reason) in [(false, "truncated"), (true, "failed")] {
-        let recorder = DebuggingRecorder::new();
-        let _guard = metrics::set_default_local_recorder(&recorder);
-        let mut server = start().await;
-        let mut agent = server.start_agent().await;
-        send_lines(&mut agent, 0..1).await;
-        let mut frame = BytesMut::new();
-        write_frame(&agent.seal(LOG), &mut frame).unwrap();
-        agent.write_bytes(&frame[..frame.len() - 1]).await;
-        agent.wait_until_received().await;
-        if is_reset {
-            agent.reset();
-        } else {
-            drop(agent);
-        }
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start().await;
+    let mut agent = server.start_agent().await;
+    send_lines(&mut agent, 0..1).await;
+    let mut frame = BytesMut::new();
+    write_frame(&agent.seal(LOG), &mut frame).unwrap();
+    agent.write_bytes(&frame[..frame.len() - 1]).await;
+    server.go_offline(agent).await;
 
-        server.assert_next_lines(0..1).await;
-        server.wait_until_offline().await;
-        server.assert_no_event();
-        assert_eq!(dropped_events(&recorder, reason), 1, "{reason}");
-    }
+    server.assert_next_lines(0..1).await;
+    server.assert_no_event();
+    assert_eq!(dropped_events(&recorder, "truncated"), 1);
 }
 
+/// What the agent had not sent yet is gone, and nobody knows how much that was.
+#[tokio::test]
+async fn reset_connection_counts_as_a_loss() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start().await;
+    let mut agent = server.start_agent().await;
+    send_lines(&mut agent, 0..1).await;
+    agent.wait_until_received().await;
+    agent.reset();
+
+    server.assert_next_lines(0..1).await;
+    server.wait_until_offline().await;
+    assert_eq!(dropped_events(&recorder, "failed"), 1);
+}
+
+/// The agent gave up while the server did not read. Its system still has lines
+/// to deliver, but throws them away if the server writes to it now.
+#[tokio::test]
+async fn late_reply_does_not_destroy_lines_on_their_way() {
+    let mut server = start_with(small_queue).await;
+    let mut agent = server.start_blocked_agent(20).await;
+    agent.send(KEEPALIVE).await;
+    // More than the receive buffer of the server has room for.
+    send_lines(&mut agent, 20..4000).await;
+    drop(agent);
+
+    server.assert_next_lines(0..4000).await;
+}
 /// Checks the counters as well: the startup of the second connection has a
 /// higher one than all the lines that are still to be read from the first.
 #[tokio::test]
