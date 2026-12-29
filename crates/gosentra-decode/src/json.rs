@@ -1,54 +1,141 @@
 //! JSON log lines: one object per line, with the names that loggers commonly use.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+use std::fmt;
 use std::net::IpAddr;
 
-use serde_json::{Map, Value};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::{Event, http};
 
-/// Reads the fields by their known names, the preferred name first.
+// The names of each field, the preferred one first.
+const TIME: &[&str] = &["time", "timestamp", "@timestamp", "datetime"];
+const PEER_IP: &[&str] = &["remote_addr", "client_ip", "src_ip", "ip"];
+const FORWARDED_FOR: &[&str] = &["x_forwarded_for", "http_x_forwarded_for"];
+const CF_CONNECTING_IP: &[&str] = &["cf_connecting_ip", "http_cf_connecting_ip"];
+const METHOD: &[&str] = &["method", "request_method"];
+const URL: &[&str] = &["url", "uri", "request_uri", "path"];
+const STATUS_CODE: &[&str] = &["status", "status_code"];
+const BYTES: &[&str] = &["bytes", "body_bytes_sent", "size"];
+const REFERER: &[&str] = &["referer", "http_referer"];
+const USER_AGENT: &[&str] = &["user_agent", "http_user_agent"];
+const HOST: &[&str] = &["host", "http_host"];
+const USER: &[&str] = &["user", "remote_user"];
+const LEVEL: &[&str] = &["level", "severity", "level_name"];
+const MESSAGE: &[&str] = &["message", "msg"];
+
+/// All names that are read; the values of others are skipped.
+const KNOWN: [&[&str]; 14] = [
+    TIME,
+    PEER_IP,
+    FORWARDED_FOR,
+    CF_CONNECTING_IP,
+    METHOD,
+    URL,
+    STATUS_CODE,
+    BYTES,
+    REFERER,
+    USER_AGENT,
+    HOST,
+    USER,
+    LEVEL,
+    MESSAGE,
+];
+
+/// Reads the fields by their known names.
 ///
 /// The first name that holds text decides: if that is not a valid address or
 /// time, the field stays empty instead of taking its value from another name.
 pub(crate) fn decode(line: &str) -> Option<Event> {
-    let object: Map<String, Value> = serde_json::from_str(line).ok()?;
-    let text = |names: &[&str]| first(&object, names, as_text);
-    let owned = |names: &[&str]| text(names).map(str::to_owned);
-    let number = |names: &[&str]| first(&object, names, as_number);
+    let object: Object = serde_json::from_str(line).ok()?;
+    let text = |names| object.first(names, as_text);
+    let owned = |names| text(names).map(str::to_owned);
+    let number = |names| object.first(names, as_number);
 
     Some(Event {
-        time: text(&["time", "timestamp", "@timestamp", "datetime"])
-            .and_then(|time| OffsetDateTime::parse(time, &Rfc3339).ok()),
-        peer_ip: text(&["remote_addr", "client_ip", "src_ip", "ip"]).and_then(|ip| ip.parse().ok()),
-        forwarded_for: text(&["x_forwarded_for", "http_x_forwarded_for"])
-            .and_then(http::address_list),
-        cf_connecting_ip: owned(&["cf_connecting_ip", "http_cf_connecting_ip"])
-            .filter(|ip| ip.parse::<IpAddr>().is_ok()),
-        method: owned(&["method", "request_method"]),
-        url: owned(&["url", "uri", "request_uri", "path"]),
-        status_code: number(&["status", "status_code"]).and_then(http::status_code),
-        bytes: number(&["bytes", "body_bytes_sent", "size"]),
-        referer: owned(&["referer", "http_referer"]),
-        user_agent: owned(&["user_agent", "http_user_agent"]),
-        host: owned(&["host", "http_host"]),
-        user: owned(&["user", "remote_user"]),
-        level: owned(&["level", "severity", "level_name"]),
-        message: owned(&["message", "msg"]),
+        time: text(TIME).and_then(|time| OffsetDateTime::parse(time, &Rfc3339).ok()),
+        peer_ip: text(PEER_IP).and_then(|ip| ip.parse().ok()),
+        forwarded_for: text(FORWARDED_FOR).and_then(http::trailing_addresses),
+        cf_connecting_ip: owned(CF_CONNECTING_IP).filter(|ip| ip.parse::<IpAddr>().is_ok()),
+        method: owned(METHOD),
+        url: owned(URL),
+        status_code: number(STATUS_CODE).and_then(http::status_code),
+        bytes: number(BYTES),
+        referer: owned(REFERER),
+        user_agent: owned(USER_AGENT),
+        host: owned(HOST),
+        user: owned(USER),
+        level: owned(LEVEL),
+        message: owned(MESSAGE),
         ..Event::default()
     })
 }
 
-/// The value of the first of `names` that `read` can use.
-fn first<'a, T>(
-    object: &'a Map<String, Value>,
-    names: &[&str],
-    read: impl Fn(&'a Value) -> Option<T>,
-) -> Option<T> {
-    names
-        .iter()
-        .find_map(|name| object.get(*name).and_then(&read))
+/// The values of the known names in a JSON object. A name that appears again
+/// with another value has `None`, because nothing tells which one is true.
+struct Object(BTreeMap<&'static str, Option<Value>>);
+
+impl Object {
+    /// The value of the first of `names` that `read` can use. There is none if
+    /// any of the names has two values.
+    fn first<'a, T>(&'a self, names: &[&str], read: impl Fn(&'a Value) -> Option<T>) -> Option<T> {
+        let mut found = None;
+        for value in names.iter().filter_map(|name| self.0.get(*name)) {
+            let value = value.as_ref()?;
+            found = found.or_else(|| read(value));
+        }
+        found
+    }
+}
+
+impl<'de> Deserialize<'de> for Object {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+struct ObjectVisitor;
+
+impl<'de> Visitor<'de> for ObjectVisitor {
+    type Value = Object;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Object, A::Error> {
+        let mut values = BTreeMap::new();
+        while let Some(name) = map.next_key::<String>()? {
+            let Some(name) = known_name(&name) else {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            };
+            let value: Value = map.next_value()?;
+            match values.entry(name) {
+                Entry::Vacant(entry) => {
+                    entry.insert(Some(value));
+                }
+                Entry::Occupied(mut entry) => {
+                    if entry.get().as_ref() != Some(&value) {
+                        entry.insert(None);
+                    }
+                }
+            }
+        }
+        Ok(Object(values))
+    }
+}
+
+fn known_name(name: &str) -> Option<&'static str> {
+    KNOWN
+        .into_iter()
+        .flatten()
+        .copied()
+        .find(|known| *known == name)
 }
 
 /// Text that says something: loggers write `-` or nothing for a missing value.
@@ -67,7 +154,7 @@ fn as_number(value: &Value) -> Option<u64> {
 mod tests {
     use time::macros::datetime;
 
-    use crate::{Decoder, Event};
+    use crate::{Decoded, Decoder, Event};
 
     /// Decodes a line that must be a JSON object.
     fn decode(line: &str) -> Event {
@@ -257,6 +344,72 @@ mod tests {
         // A client that sends the header twice.
         let event = decode(r#"{"cf_connecting_ip":"192.0.2.1, 192.0.2.2"}"#);
         assert_eq!(event.cf_connecting_ip, None);
+    }
+
+    #[test]
+    fn forwarded_for_keeps_the_addresses_at_the_right_end() {
+        for (logged, kept) in [
+            ("x, 203.0.113.7", Some("203.0.113.7")),
+            (
+                "203.0.113.9, x, 198.51.100.2,192.0.2.1",
+                Some("198.51.100.2, 192.0.2.1"),
+            ),
+            ("192.0.2.1, x", None),
+        ] {
+            let event = decode(&format!(r#"{{"x_forwarded_for":"{logged}"}}"#));
+            assert_eq!(event.forwarded_for.as_deref(), kept, "{logged}");
+        }
+    }
+
+    #[test]
+    fn names_with_two_values_leave_the_field_empty() {
+        let line = r#"{"remote_addr":"203.0.113.7","status":404,"time":"2026-12-29T03:00:00Z","url":"/x",
+            "remote_addr":"192.0.2.66","status":200,"time":"2020-01-01T00:00:00Z"}"#;
+        for decoder in [
+            Decoder::Json,
+            Decoder::NginxAccess,
+            Decoder::BunkerwebAccess,
+        ] {
+            let Decoded { event, parsed } = decoder.decode(line);
+            assert!(parsed);
+            assert_eq!(
+                (event.peer_ip, event.status_code, event.time),
+                (None, None, None)
+            );
+            assert_eq!(event.url.as_deref(), Some("/x"));
+        }
+    }
+
+    #[test]
+    fn nothing_settles_which_of_two_addresses_is_meant() {
+        let peers = [
+            r#"{"remote_addr":"203.0.113.7","remote\u005faddr":"192.0.2.66"}"#,
+            r#"{"remote_addr":"","remote_addr":"192.0.2.66"}"#,
+            r#"{"remote_addr":"192.0.2.66","remote_addr":"203.0.113.7","remote_addr":"192.0.2.66"}"#,
+            // Another name for the same field does not settle it.
+            r#"{"remote_addr":"203.0.113.7","remote_addr":"","ip":"192.0.2.66"}"#,
+            r#"{"remote_addr":"203.0.113.7","ip":"192.0.2.1","ip":"192.0.2.66"}"#,
+        ]
+        .map(|line| decode(line).peer_ip);
+        assert_eq!(peers, [None; 5]);
+    }
+
+    #[test]
+    fn names_repeated_with_the_same_value_are_read() {
+        let event = decode(r#"{"status":404,"ip":"192.0.2.1","status":404,"ip":"192.0.2.1"}"#);
+        assert_eq!(event.status_code, Some(404));
+        assert_eq!(event.peer_ip, Some([192, 0, 2, 1].into()));
+    }
+
+    #[test]
+    fn odd_values_of_unknown_names_do_not_matter() {
+        let nested = "[".repeat(10_000) + &"]".repeat(10_000);
+        let read = [r#""\ud800""#, "1e999", &nested].map(|value| {
+            let line = format!(r#"{{"status":404,"x":{value},"url":"/x"}}"#);
+            let event = Decoder::Json.decode(&line).event;
+            (event.status_code, event.url)
+        });
+        assert_eq!(read, [(); 3].map(|()| (Some(404), Some("/x".to_owned()))));
     }
 
     #[test]

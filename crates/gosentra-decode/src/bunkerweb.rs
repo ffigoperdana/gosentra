@@ -17,7 +17,9 @@ pub(crate) fn decode(line: &str) -> Option<Event> {
         });
     }
 
-    // nginx refuses a host with spaces, so the address is the second word.
+    // The address is the second word, because nginx refuses a host with spaces
+    // since 1.21.1. This format is therefore only safe to read from BunkerWeb
+    // 1.5 (nginx 1.24) on. In 1.4 (nginx 1.20) a client could forge the address.
     let (host, rest) = client.split_once(' ')?;
     let (peer_ip, user) = http::peer_and_user(rest)?;
     let user = user

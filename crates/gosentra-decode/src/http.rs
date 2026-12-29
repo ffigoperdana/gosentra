@@ -65,11 +65,18 @@ pub(crate) fn text(raw: &str) -> Option<String> {
     (!matches!(raw, "" | "-")).then(|| unescape(raw))
 }
 
-/// Returns `text` if it is a comma-separated list of addresses.
-pub(crate) fn address_list(text: &str) -> Option<String> {
-    text.split(',')
-        .all(|part| part.trim_matches(' ').parse::<IpAddr>().is_ok())
-        .then(|| text.to_owned())
+/// The addresses that end an `X-Forwarded-For` header, separated by `, `.
+///
+/// Every proxy appends the address it saw, so the client only controls the
+/// start. Whatever it put there must not cost us the rest.
+pub(crate) fn trailing_addresses(header: &str) -> Option<String> {
+    let mut addresses: Vec<&str> = header
+        .rsplit(',')
+        .map(|part| part.trim_matches(' '))
+        .take_while(|part| part.parse::<IpAddr>().is_ok())
+        .collect();
+    addresses.reverse();
+    (!addresses.is_empty()).then(|| addresses.join(", "))
 }
 
 /// Reads digits. Unlike `parse` alone it refuses a sign.
@@ -96,7 +103,7 @@ fn read_tail(tail: &str, event: &mut Event) -> Option<()> {
     let (user_agent, rest) = until_quote(rest.strip_prefix(" \"")?)?;
     event.user_agent = text(user_agent);
     let (forwarded_for, _) = until_quote(rest.strip_prefix(" \"")?)?;
-    event.forwarded_for = address_list(forwarded_for);
+    event.forwarded_for = trailing_addresses(forwarded_for);
     Some(())
 }
 
@@ -206,33 +213,42 @@ mod tests {
     }
 
     #[test]
-    fn reads_forwarded_for_only_if_it_holds_nothing_but_addresses() {
+    fn forwarded_for_keeps_the_addresses_at_the_right_end() {
         let line = |forwarded_for: &str| {
             format!(
                 r#"192.0.2.10 - - [29/Dec/2026:10:00:00 +0700] "GET / HTTP/1.1" 200 5 "-" "curl/8" "{forwarded_for}""#
             )
         };
-        for addresses in [
-            "198.51.100.9",
-            "198.51.100.9, 192.0.2.1",
-            "198.51.100.9,2001:db8::7",
+        for (logged, kept) in [
+            ("198.51.100.9", Some("198.51.100.9")),
+            ("198.51.100.9, 192.0.2.1", Some("198.51.100.9, 192.0.2.1")),
+            (
+                "198.51.100.9,2001:db8::7  , 192.0.2.1",
+                Some("198.51.100.9, 2001:db8::7, 192.0.2.1"),
+            ),
+            // The client sent the start, a proxy added what it saw.
+            ("x, 203.0.113.7", Some("203.0.113.7")),
+            (", 203.0.113.7", Some("203.0.113.7")),
+            (r"\x22, 203.0.113.7", Some("203.0.113.7")),
+            (
+                "203.0.113.9, x, 198.51.100.2, 192.0.2.1",
+                Some("198.51.100.2, 192.0.2.1"),
+            ),
+            ("198.51.100.9:443, 192.0.2.1", Some("192.0.2.1")),
+            ("-", None),
+            ("", None),
+            ("unknown", None),
+            ("198.51.100.9, unknown", None),
+            ("198.51.100.9,", None),
+            ("198.51.100.9 192.0.2.1", None),
+            ("198.51.100.9:443", None),
+            (r"198.51.100.9\x22", None),
         ] {
             assert_eq!(
-                decode(&line(addresses)).forwarded_for.as_deref(),
-                Some(addresses)
+                decode(&line(logged)).forwarded_for.as_deref(),
+                kept,
+                "{logged}"
             );
-        }
-        for other in [
-            "-",
-            "",
-            "unknown",
-            "198.51.100.9, unknown",
-            "198.51.100.9,",
-            "198.51.100.9 192.0.2.1",
-            "198.51.100.9:443",
-            r"198.51.100.9\x22",
-        ] {
-            assert_eq!(decode(&line(other)).forwarded_for, None, "{other}");
         }
         // Only the field right after the user agent has that meaning.
         let line = with_request(r#""GET / HTTP/1.1" 200 5"#) + r#" 0.003 "198.51.100.9""#;

@@ -18,7 +18,8 @@ pub struct Event {
     pub time: Option<OffsetDateTime>,
     /// The address that connected, which can be a proxy.
     pub peer_ip: Option<IpAddr>,
-    /// `X-Forwarded-For` as sent, if it holds nothing but addresses.
+    /// The addresses that end `X-Forwarded-For`, separated by `, `. Proxies
+    /// append to this header, so the client may have made up the first ones.
     pub forwarded_for: Option<String>,
     pub cf_connecting_ip: Option<String>,
     pub method: Option<String>,

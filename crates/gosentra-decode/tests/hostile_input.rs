@@ -66,8 +66,8 @@ fn client_text() -> impl Strategy<Value = String> {
     vec(part, 0..8).prop_map(|parts| parts.concat())
 }
 
-/// A host name as nginx accepts it: it refuses whitespace, control characters
-/// and slashes.
+/// A host name as nginx accepts it since 1.21.1, which BunkerWeb has since 1.5:
+/// without whitespace, control characters and slashes.
 fn client_host() -> impl Strategy<Value = String> {
     client_text().prop_map(|text| {
         text.chars()
@@ -100,6 +100,26 @@ fn assert_server_fields(decoded: &Decoded, line: &str) {
     assert_eq!(event.time, Some(TIME), "{line}");
     assert_eq!(event.status_code, Some(404), "{line}");
     assert_eq!(event.bytes, Some(153), "{line}");
+}
+
+fn is_address(text: &str) -> bool {
+    text.parse::<IpAddr>().is_ok()
+}
+
+/// `reported` must be the addresses that end `header`, all of them.
+fn assert_forwarded_for(reported: Option<&str>, header: &str) {
+    let sent: Vec<&str> = header
+        .split(',')
+        .map(|part| part.trim_matches(' '))
+        .collect();
+    let kept: Vec<&str> = reported.map_or_else(Vec::new, |list| list.split(", ").collect());
+    assert!(kept.iter().all(|part| is_address(part)), "{header}");
+    assert!(sent.ends_with(&kept), "{header}");
+    let dropped = &sent[..sent.len() - kept.len()];
+    assert!(
+        dropped.last().is_none_or(|part| !is_address(part)),
+        "{header}"
+    );
 }
 
 fn is_unparsed(event: &Event) -> bool {
@@ -158,9 +178,8 @@ proptest! {
                 prop_assert!(line.contains(&status.to_string()));
             }
             if let Some(addresses) = event.forwarded_for {
-                let quoted = format!("\"{addresses}\"");
-                prop_assert!(line.contains(&quoted));
-                prop_assert!(addresses.split(',').all(|ip| ip.trim().parse::<IpAddr>().is_ok()));
+                prop_assert!(addresses.split(", ").all(|ip| line.contains(ip)));
+                prop_assert!(addresses.split(", ").all(is_address));
             }
         }
     }
@@ -190,7 +209,26 @@ proptest! {
             prop_assert_eq!(event.user.as_deref(), reported(&user));
             prop_assert_eq!(event.referer.as_deref(), reported(&referer));
             prop_assert_eq!(event.user_agent.as_deref(), reported(&user_agent));
-            prop_assert!(event.forwarded_for.is_none() || event.forwarded_for == forwarded_for);
+            assert_forwarded_for(
+                event.forwarded_for.as_deref(),
+                forwarded_for.as_deref().unwrap_or_default(),
+            );
+        }
+    }
+
+    /// Proxies append the address they saw to what the client sent.
+    #[test]
+    fn clients_cannot_erase_what_a_proxy_added(sent in client_text()) {
+        let header = format!("{sent}, 198.51.100.2");
+        let text = format!(
+            r#"{PEER} - - [29/Dec/2026:10:00:00 +0700] "GET / HTTP/1.1" 404 153 "-" "-" "{}""#,
+            nginx_escape(&header),
+        );
+        let json = json!({ "x_forwarded_for": header }).to_string();
+        for line in [text, json] {
+            let list = Decoder::NginxAccess.decode(&line).event.forwarded_for.unwrap_or_default();
+            prop_assert_eq!(list.split(", ").last(), Some("198.51.100.2"));
+            assert_forwarded_for(Some(&list), &header);
         }
     }
 
@@ -240,10 +278,9 @@ proptest! {
             let event = decoded.event;
             prop_assert_eq!(event.user.as_deref(), reported(&user));
             prop_assert_eq!(event.url.as_deref(), reported(&url));
-            for value in [event.forwarded_for, event.cf_connecting_ip].into_iter().flatten() {
-                prop_assert_eq!(&value, &header);
-                prop_assert!(value.split(',').all(|ip| ip.trim().parse::<IpAddr>().is_ok()));
-            }
+            assert_forwarded_for(event.forwarded_for.as_deref(), &header);
+            let is_one_address = is_address(&header);
+            prop_assert_eq!(event.cf_connecting_ip, is_one_address.then(|| header.clone()));
         }
     }
 }
