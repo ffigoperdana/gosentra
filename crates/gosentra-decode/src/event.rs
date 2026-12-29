@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 
 /// The fields of one log line. What the line does not say, or says in a way
 /// that can be read as more than one thing, stays empty.
@@ -14,7 +14,7 @@ pub struct Event {
     pub source: &'static str,
     /// Stored as the field `type`.
     pub kind: &'static str,
-    /// Only set if the line names its time zone.
+    /// In UTC, and only set if the line names its time zone.
     pub time: Option<OffsetDateTime>,
     /// The address that connected, which can be a proxy.
     pub peer_ip: Option<IpAddr>,
@@ -43,4 +43,10 @@ pub struct Decoded {
     /// Whether the line has the shape of the decoder's format. If not, only
     /// `source` and `kind` are set.
     pub parsed: bool,
+}
+
+/// Converts the time of a line. There is none if it does not exist in UTC, as at
+/// the end of the year 9999, for which `to_offset` would panic.
+pub(crate) fn in_utc(time: OffsetDateTime) -> Option<OffsetDateTime> {
+    time.checked_to_offset(UtcOffset::UTC)
 }

@@ -114,7 +114,45 @@ impl FromStr for Decoder {
 
 #[cfg(test)]
 mod tests {
+    use time::UtcOffset;
+    use time::macros::datetime;
+
     use super::*;
+
+    /// A line for every decoder that reads times, with this one.
+    fn lines_at(rfc3339: &str, time_local: &str) -> [(Decoder, String); 7] {
+        let access = format!(r#"203.0.113.7 - - [{time_local}] "GET / HTTP/1.1" 200 5 "-" "-""#);
+        let json = format!(r#"{{"time":"{rfc3339}","status":200}}"#);
+        let syslog = format!("{rfc3339} web01 kernel: x");
+        [
+            (Decoder::NginxAccess, access.clone()),
+            (Decoder::NginxAccess, json.clone()),
+            (Decoder::BunkerwebAccess, access),
+            (Decoder::Json, json),
+            (Decoder::Laravel, format!("[{rfc3339}] local.INFO: x")),
+            (Decoder::Auth, syslog.clone()),
+            (Decoder::Syslog, syslog),
+        ]
+    }
+
+    #[test]
+    fn times_are_in_utc() {
+        for (decoder, line) in lines_at("2026-12-29T10:00:00+07:00", "29/Dec/2026:10:00:00 +0700") {
+            let time = decoder.decode(&line).event.time.unwrap();
+            assert_eq!(time, datetime!(2026-12-29 03:00 UTC), "{line}");
+            assert_eq!(time.offset(), UtcOffset::UTC, "{line}");
+        }
+    }
+
+    /// Converting them later would panic.
+    #[test]
+    fn times_that_do_not_exist_in_utc_stay_empty() {
+        for (decoder, line) in lines_at("9999-12-31T23:59:59-23:59", "31/Dec/9999:23:59:59 -2359") {
+            let decoded = decoder.decode(&line);
+            assert!(decoded.parsed, "{line}");
+            assert_eq!(decoded.event.time, None, "{line}");
+        }
+    }
 
     const ALL: [(&str, Decoder, &str, &str); 9] = [
         ("nginx-access", Decoder::NginxAccess, "nginx", "access"),

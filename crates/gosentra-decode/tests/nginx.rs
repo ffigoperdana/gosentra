@@ -205,6 +205,32 @@ fn error_lines_yield_what_they_hold() {
     }
 }
 
+#[test]
+fn every_form_of_an_error_line_names_the_client() {
+    for line in [
+        r#"2026/12/29 19:22:42 [error] 13#13: *5 connect() failed (111: Connection refused) while connecting to upstream, client: 203.0.113.7, server: app.example.internal, request: "GET /private/x HTTP/1.1", subrequest: "/auth", upstream: "http://127.0.0.1:9/auth", host: "app.example.internal", referrer: "https://a/""#,
+        r#"2026/12/29 19:22:43 [error] 13#13: *8 limiting requests, excess: 1.000 by zone "one", client: 203.0.113.7, server: app.example.internal, request: "GET /slow HTTP/1.1", host: "app.example.internal""#,
+        r#"2026/12/29 19:22:43 [error] 13#13: *9 open() "/srv/x" failed (2: No such file or directory), client: 203.0.113.7, server: , request: "GET /x HTTP/1.1", host: "app.example.internal""#,
+        "2026/12/29 19:22:45 [info] 13#13: *15 SSL_do_handshake() failed (SSL: error:0A0000F4:SSL routines::unexpected message) while SSL handshaking, client: 203.0.113.7, server: 0.0.0.0:83",
+        r#"2026/12/29 19:22:45 [error] 13#13: *16 connect() failed (111: Connection refused) while connecting to upstream, client: 203.0.113.7, server: 0.0.0.0:84, upstream: "127.0.0.1:9", bytes from/to client:0/0, bytes from/to upstream:0/0"#,
+    ] {
+        let event = decode(Decoder::NginxError, line);
+        assert_eq!(event.peer_ip, Some([203, 0, 113, 7].into()), "{line}");
+        assert!(!event.message.unwrap().contains(", client: "));
+    }
+}
+
+/// PHP failed on `/login?u=a,%20client:%20192.0.2.66,%20server:%20x`. The client
+/// that nginx added follows the stack trace, on a line without a time.
+#[test]
+fn an_error_of_an_application_does_not_name_the_client() {
+    let line = r#"2026/12/29 19:16:06 [error] 15#15: *1 FastCGI sent in stderr: "PHP message: PHP Fatal error:  Uncaught Exception: no such user a, client: 192.0.2.66, server: x in /srv/app/a.php:3"#;
+    assert_no_client(&decode(Decoder::NginxError, line));
+
+    let last = r#"  thrown in /srv/app/a.php on line 3" while reading response header from upstream, client: 203.0.113.7, server: app.example.internal, request: "GET /login?u=a,%20client:%20192.0.2.66,%20server:%20x HTTP/1.1", upstream: "fastcgi://127.0.0.1:9001", host: "app.example.internal""#;
+    assert!(!Decoder::NginxError.decode(last).parsed);
+}
+
 /// The client asked for `/a%2C%20client%3A%20192.0.2.1%2C%20server%3A%20x`, or
 /// sent the same text as its referer.
 #[test]

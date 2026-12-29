@@ -11,7 +11,7 @@ use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::{Event, http};
+use crate::{Event, event, http};
 
 // The names of each field, the preferred one first.
 const TIME: &[&str] = &["time", "timestamp", "@timestamp", "datetime"];
@@ -58,7 +58,9 @@ pub(crate) fn decode(line: &str) -> Option<Event> {
     let number = |names| object.first(names, as_number);
 
     Some(Event {
-        time: text(TIME).and_then(|time| OffsetDateTime::parse(time, &Rfc3339).ok()),
+        time: text(TIME)
+            .and_then(|time| OffsetDateTime::parse(time, &Rfc3339).ok())
+            .and_then(event::in_utc),
         peer_ip: text(PEER_IP).and_then(|ip| ip.parse().ok()),
         forwarded_for: text(FORWARDED_FOR).and_then(http::trailing_addresses),
         cf_connecting_ip: owned(CF_CONNECTING_IP).filter(|ip| ip.parse::<IpAddr>().is_ok()),

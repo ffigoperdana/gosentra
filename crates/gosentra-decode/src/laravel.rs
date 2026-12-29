@@ -7,7 +7,7 @@
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::Event;
+use crate::{Event, event};
 
 const LEVELS: [&str; 8] = [
     "DEBUG",
@@ -21,8 +21,8 @@ const LEVELS: [&str; 8] = [
 ];
 
 /// Reads `[time] channel.LEVEL: message` from the first line.
-pub(crate) fn decode(event: &str) -> Option<Event> {
-    let line = event.lines().next()?;
+pub(crate) fn decode(text: &str) -> Option<Event> {
+    let line = text.lines().next()?;
     let (time, rest) = line.strip_prefix('[')?.split_once("] ")?;
     if time.is_empty() {
         return None;
@@ -35,7 +35,9 @@ pub(crate) fn decode(event: &str) -> Option<Event> {
     let message = message.strip_prefix(' ').unwrap_or(message);
     Some(Event {
         // By default there is no zone in it.
-        time: OffsetDateTime::parse(time, &Rfc3339).ok(),
+        time: OffsetDateTime::parse(time, &Rfc3339)
+            .ok()
+            .and_then(event::in_utc),
         level: Some(level.to_ascii_lowercase()),
         message: (!message.is_empty()).then(|| message.to_owned()),
         ..Event::default()

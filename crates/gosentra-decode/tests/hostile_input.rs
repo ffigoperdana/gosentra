@@ -35,7 +35,9 @@ const LINES: [&str; 5] = [
     r#"{"time":"2026-12-29T10:00:00+07:00","remote_addr":"203.0.113.7","x_forwarded_for":"198.51.100.9, 192.0.2.1","host":"a","method":"GET","url":"/","status":"404","bytes":153}"#,
 ];
 
-/// The same for decoders that report no status.
+/// The same for decoders that report no status. `Invalid user` is left out: it is
+/// also read without a port, as OpenSSH 6.6 writes it, so a cut in the address
+/// can leave another one. sshd limits names, so its own cut never falls there.
 const LINES_WITHOUT_STATUS: [&str; 8] = [
     r#"2026/12/29 10:00:00 [error] 12#12: *5 open() "/srv/x" failed (2: No such file or directory), client: 203.0.113.7, server: a, request: "GET /x HTTP/1.1", upstream: "http://a/", host: "a", referrer: "https://a/""#,
     "[2026-12-29T10:00:00+07:00] production.ERROR: boom\n#0 a.php(1)",
@@ -116,6 +118,50 @@ fn nginx_escape(text: &str) -> String {
         }
     }
     escaped
+}
+
+/// Names that aim at the place where sshd cuts a message: filler, some of which
+/// grows when it is escaped, an address, and spaces that can get lost.
+fn aimed_name() -> impl Strategy<Value = String> {
+    let filler = (select(&["\u{1}", "\\", "a"][..]), 60..190usize, 0..8usize);
+    let forged = select(
+        &[
+            " 192.0.2.66 port 1",
+            " 192.0.2.66 port 1 [preauth]",
+            " 192.0.2.66 port",
+            " from 192.0.2.66",
+            " from 192.0.2.66 port 1",
+            " from 192.0.2.66 port 1 ssh2",
+        ][..],
+    );
+    (filler, forged, 0..120usize).prop_map(|((filler, times, rest), forged, spaces)| {
+        [
+            &filler.repeat(times),
+            &"a".repeat(rest),
+            forged,
+            &" ".repeat(spaces),
+        ]
+        .concat()
+    })
+}
+
+/// Escapes text as sshd does, once in the process that serves the client and
+/// once in the one that logs.
+fn sshd_escape(raw: &[u8]) -> String {
+    let escape = |raw: &[u8]| -> String {
+        raw.iter()
+            .map(|&byte| match byte {
+                b'\\' => r"\\".to_owned(),
+                b' '..=b'~' => char::from(byte).to_string(),
+                _ => format!("\\{byte:03o}"),
+            })
+            .collect()
+    };
+    escape(escape(raw).as_bytes())
+}
+
+fn first_bytes(text: &str, limit: usize) -> &[u8] {
+    &text.as_bytes()[..text.len().min(limit)]
 }
 
 /// The text a decoder should report, given that `-` stands for nothing.
@@ -367,28 +413,66 @@ proptest! {
         prop_assert!(text.starts_with(&message) && !message.contains('\n'));
     }
 
+    /// The error text of an application, up to its first newline. nginx only
+    /// adds the client after the last one.
     #[test]
-    fn sshd_lines_cannot_be_forged(user in client_text(), text in client_text()) {
-        let is_clear = !user.contains(" ssh2:");
-        // sshd does not always know the address.
-        for peer in [PEER, "UNKNOWN"] {
-            // Whether the client can hide its address by its choice of texts.
-            for (message, is_clear) in [
-                (format!("Failed password for invalid user {user} from {peer} port 4242"), is_clear),
-                (format!("Failed password for invalid user {user} from {peer} port 4242 ssh2"), is_clear),
-                (format!("Accepted publickey for {user} from {peer} port 4242 ssh2: ED25519 SHA256:x"), is_clear),
-                (format!("Failed publickey for {user} from {peer} port 4242 ssh2: ED25519-CERT SHA256:x ID {text} (serial 0) CA ED25519 SHA256:y"), false),
-                (format!("Failed publickey for {user} from {peer} port 4242 ssh2: ED25519-CERT SHA256:x ID {text}"), false),
-                (format!("Failed password for invalid user {user} from {peer} port 4242 ssh2 [preauth]"), false),
-                (format!("Invalid user {user} from {peer}"), true),
-                (format!("Invalid user {user} from {peer} port 4242"), true),
-                (format!("error: maximum authentication attempts exceeded for {user} from {peer} port 4242 ssh2 [preauth]"), true),
-                (format!("Connection closed by invalid user {user} {peer} port 4242 [preauth]"), true),
-                (format!("Connection reset by authenticating user {user} {peer} port 4242 [preauth]"), true),
-                (format!("Disconnected from user {user} {peer} port 4242"), true),
-                (format!("Received disconnect from {peer} port 4242:11: {text}"), true),
-                (format!("Received disconnect from {peer} port 4242:11: {text} [preauth]"), true),
-            ] {
+    fn errors_of_applications_name_no_client(text in client_text()) {
+        let line = format!(
+            r#"2026/12/29 10:00:00 [error] 12#12: *5 FastCGI sent in stderr: "PHP message: PHP Fatal error:  Uncaught Exception: no such user {text} in /srv/app/a.php:3"#
+        );
+        for decoder in [Decoder::NginxError, Decoder::BunkerwebError] {
+            let Decoded { event, parsed } = decoder.decode(&line);
+            prop_assert!(parsed);
+            prop_assert_eq!((event.peer_ip, event.time), (None, None));
+            prop_assert_eq!((event.method, event.url, event.host), (None, None, None));
+        }
+    }
+
+    #[test]
+    fn sshd_lines_cannot_be_forged(
+        name in prop_oneof![client_text(), aimed_name()],
+        text in prop_oneof![client_text(), aimed_name()],
+        is_stripped in any::<bool>(),
+    ) {
+        // The limits that sshd has for a name.
+        let login = |start: &str| [start.as_bytes(), first_bytes(&name, 100), b" from "].concat();
+        let closed = |start: &str, kind: &str| {
+            let user = format!("{kind}{name}");
+            [start.as_bytes(), first_bytes(&user, 200), b" "].concat()
+        };
+        let reason = String::from_utf8_lossy(first_bytes(&text, 400)).into_owned();
+        let certificate = format!(" port 4242 ssh2: ED25519-CERT SHA256:x ID {text} (serial 0) CA ED25519 SHA256:y");
+
+        // A client can hide its address with ` ssh2:` in its name.
+        let is_clear = !name.contains(" ssh2:");
+
+        // What precedes and follows the address, and whether it must be read if
+        // the name leaves it near the start.
+        for (before, after, is_clear) in [
+            (login("Failed password for invalid user "), " port 4242", is_clear),
+            (login("Failed keyboard-interactive/pam for invalid user "), " port 4242 ssh2", is_clear),
+            (login("Accepted publickey for "), " port 4242 ssh2: ED25519 SHA256:x", is_clear),
+            (login("Failed publickey for "), &certificate, false),
+            (login("Failed password for invalid user "), " port 4242 ssh2 [preauth]", false),
+            (login("Invalid user "), "", true),
+            (login("Invalid user "), " port 4242", true),
+            (login("error: maximum authentication attempts exceeded for invalid user "), " port 4242 ssh2 [preauth]", true),
+            (closed("Connection closed by ", "invalid user "), " port 4242 [preauth]", true),
+            (closed("Connection reset by ", "authenticating user "), " port 4242 [preauth]", true),
+            (closed("Disconnected from ", "invalid user "), " port 4242 [preauth]", true),
+            (closed("Disconnected from ", "user "), " port 4242", true),
+            (b"Received disconnect from ".to_vec(), &format!(" port 4242:11: {reason} [preauth]"), true),
+            (b"error: Received disconnect from ".to_vec(), &format!(" port 4242:3: {reason}"), true),
+        ] {
+            let before = sshd_escape(&before);
+            let must_be_read = is_clear && before.len() < 256;
+            // sshd does not always know the address.
+            for peer in [PEER, "UNKNOWN"] {
+                let mut message = format!("{before}{peer}{}", sshd_escape(after.as_bytes()));
+                message.truncate(500);
+                if is_stripped {
+                    message.truncate(message.trim_end().len());
+                }
                 // How rsyslog writes the same message again.
                 let repeated = format!("message repeated 2 times: [ {message}]");
                 for message in [message, repeated] {
@@ -399,7 +483,7 @@ proptest! {
                         prop_assert_eq!((event.time, event.status_code), (Some(TIME), None));
                         prop_assert_eq!(event.message.as_ref(), Some(&message));
                         prop_assert!(
-                            event.peer_ip == peer.parse().ok() || (event.peer_ip.is_none() && !is_clear),
+                            event.peer_ip == peer.parse().ok() || (event.peer_ip.is_none() && !must_be_read),
                             "{message}"
                         );
                     }
@@ -408,7 +492,6 @@ proptest! {
         }
     }
 }
-
 /// Agents cut lines that are too long. A number or address that lost its end
 /// is another number or address.
 #[test]

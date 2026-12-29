@@ -53,6 +53,7 @@ impl SourceMap {
         first.map_or(Decoder::Raw, |index| self.decoders[index])
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

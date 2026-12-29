@@ -15,13 +15,24 @@ use time::macros::format_description;
 use time::parsing::Parsed;
 use time::{OffsetDateTime, PrimitiveDateTime};
 
-use crate::{Event, http};
+use crate::{Event, event, http};
 
 const OLD_TIME: StaticFormatDescription =
     format_description!("[month repr:short] [day padding:space] [hour]:[minute]:[second]");
 
 /// The length of `Dec 29 10:00:00`.
 const OLD_TIME_LEN: usize = 15;
+
+/// The last address in a message from sshd only counts if it starts within this
+/// many bytes.
+///
+/// sshd cuts messages at 500 characters, and a name can grow when it is escaped,
+/// so a client can have the cut remove its real address and leave one of its
+/// own. For that, the up to 200 bytes of its name must fill the 500 characters.
+/// Only spaces can follow the false address, because they can get lost, and they
+/// do not grow. So most of the characters stand before that address: it cannot
+/// start before about the 380th.
+const LAST_ADDRESS_WITHIN: usize = 256;
 
 /// Reads `time host program[pid]: message`.
 pub(crate) fn decode(line: &str) -> Option<Event> {
@@ -68,7 +79,7 @@ fn split_time(line: &str) -> Option<(Option<OffsetDateTime>, &str)> {
     if zoned.is_none() {
         PrimitiveDateTime::parse(time, &Iso8601::DEFAULT).ok()?;
     }
-    Some((zoned, rest))
+    Some((zoned.and_then(event::in_utc), rest))
 }
 
 /// The name in `program[pid]:` or `program:`.
@@ -91,8 +102,15 @@ fn repeated(message: &str) -> Option<&str> {
 
 /// The address and user name in a message from sshd. Only messages of a known
 /// shape have them, because an address in any other place can be made up.
+///
+/// Very old versions, without privilege separation, also log a method of any
+/// length that the client chose, so their messages can still be forged.
 fn sshd(message: &str) -> Option<(IpAddr, &str)> {
-    if let Some(rest) = after(message, &["Received disconnect from "]) {
+    let disconnect = [
+        "Received disconnect from ",
+        "error: Received disconnect from ",
+    ];
+    if let Some(rest) = after(message, &disconnect) {
         // The client chooses the end.
         let (peer, rest) = rest.split_once(" port ")?;
         let (port, _reason) = rest.split_once(':')?;
@@ -100,44 +118,57 @@ fn sshd(message: &str) -> Option<(IpAddr, &str)> {
     }
 
     // In all others it chooses the text before the address, so the last one counts.
-    let closed = [
-        "Connection closed by ",
-        "Connection reset by ",
-        "Disconnected from ",
-    ];
-    if let Some(rest) = after(message, &closed) {
-        let rest = rest.strip_suffix(" [preauth]").unwrap_or(rest);
-        let (rest, port) = rest.rsplit_once(" port ")?;
-        let (user, peer) = rest.rsplit_once(' ').unwrap_or(("", rest));
-        let known = ["invalid user ", "authenticating user ", "user "];
-        return Some((address(peer, port)?, after(user, &known).unwrap_or(user)));
-    }
-    if let Some(rest) = after(message, &["Invalid user "]) {
-        let (user, peer) = rest.rsplit_once(" from ")?;
+    let (start, peer, user) = login(message).or_else(|| closed(message))?;
+    (start < LAST_ADDRESS_WITHIN).then_some((peer, user))
+}
+
+/// Where the last address starts, the address, and the user name, in a message
+/// that has ` from ` before the address.
+fn login(message: &str) -> Option<(usize, IpAddr, &str)> {
+    let (before, rest) = message.rsplit_once(" from ")?;
+    let start = message.len() - rest.len();
+    if let Some(user) = after(before, &["Invalid user "]) {
         // Old versions do not log the port.
-        let (peer, port) = peer.split_once(" port ").unwrap_or((peer, "0"));
-        return Some((address(peer, port)?, user));
+        let (peer, port) = rest.split_once(" port ").unwrap_or((rest, "0"));
+        return Some((start, address(peer, port)?, user));
     }
 
+    let (rest, end) = rest.split_once(" ssh2").unwrap_or((rest, ""));
     let too_many = ["error: maximum authentication attempts exceeded for "];
-    let (user, peer) = if let Some(rest) = after(message, &too_many) {
-        rest.strip_suffix(" ssh2 [preauth]")?
-            .rsplit_once(" from ")?
+    let user = if let Some(user) = after(before, &too_many) {
+        (end == " [preauth]").then_some(user)?
     } else {
-        let (method, rest) = after(message, &["Failed ", "Accepted "])?.split_once(" for ")?;
-        let (user, rest) = rest.rsplit_once(" from ")?;
-        let (peer, end) = rest.split_once(" ssh2").unwrap_or((rest, ""));
+        let (method, user) = after(before, &["Failed ", "Accepted "])?.split_once(" for ")?;
         let is_end = end.is_empty() || end.starts_with(": ");
         // `ssh2: ` can be followed by the name in a certificate, so an address
         // after it may be as false as one in the user name before it.
         if method.contains(' ') || !is_end || user.contains(" ssh2:") {
             return None;
         }
-        (user, peer)
+        user
     };
-    let (peer, port) = peer.split_once(" port ")?;
+    let (peer, port) = rest.split_once(" port ")?;
     let user = after(user, &["invalid user "]).unwrap_or(user);
-    Some((address(peer, port)?, user))
+    Some((start, address(peer, port)?, user))
+}
+
+/// The same for messages that end in `[user ]address port number`.
+fn closed(message: &str) -> Option<(usize, IpAddr, &str)> {
+    let rest = message.strip_suffix(" [preauth]").unwrap_or(message);
+    let (rest, port) = rest.rsplit_once(" port ")?;
+    let (before, peer) = rest.rsplit_once(' ')?;
+    let closed = [
+        "Connection closed by",
+        "Connection reset by",
+        "Disconnected from",
+    ];
+    let mut user = after(before, &closed)?;
+    if !user.is_empty() {
+        user = user.strip_prefix(' ')?;
+    }
+    let known = ["invalid user ", "authenticating user ", "user "];
+    let user = after(user, &known).unwrap_or(user);
+    Some((before.len() + 1, address(peer, port)?, user))
 }
 
 /// The rest of a text that starts with one of `starts`.
@@ -378,6 +409,10 @@ mod tests {
                 "",
             ),
             ("Received disconnect from 203.0.113.7 port 1:11: ", ""),
+            (
+                "error: Received disconnect from 203.0.113.7 port 1:3: com.jcraft.jsch.JSchException: Auth fail [preauth]",
+                "",
+            ),
         ] {
             let user = (!user.is_empty()).then(|| user.to_owned());
             assert_eq!(sshd(message), (Some(PEER), user), "{message}");
@@ -456,6 +491,75 @@ mod tests {
         }
     }
 
+    /// The real address, 203.0.113.7, is behind the place where sshd cuts.
+    #[test]
+    fn an_address_at_the_end_of_a_cut_message_does_not_count() {
+        for start in [
+            "Connection closed by",
+            "Connection reset by",
+            "Disconnected from",
+        ] {
+            let start = format!("{start} invalid user ");
+            let forged = " 192.0.2.66 port 1";
+            // Control characters of the name, as they are logged.
+            let filler = r"\\001".repeat(89);
+            let rest = 500 - start.len() - filler.len() - forged.len();
+            for message in [
+                format!("{start}{filler}{}{forged}", "a".repeat(rest)),
+                // Spaces followed, which journald drops.
+                format!("{start}{}{forged}", r"\\001".repeat(75)),
+            ] {
+                assert_eq!(sshd(&message), (None, None), "{message}");
+                let repeated = format!("message repeated 2 times: [ {message}]");
+                assert_eq!(sshd(&repeated), (None, None), "{repeated}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_address_counts_in_the_first_256_bytes() {
+        for (start, before, after) in [
+            (
+                "Failed password for invalid user ",
+                " from ",
+                " port 1 ssh2",
+            ),
+            (
+                "Accepted publickey for ",
+                " from ",
+                " port 1 ssh2: ED25519 SHA256:abc",
+            ),
+            ("Invalid user ", " from ", " port 1"),
+            ("Invalid user ", " from ", ""),
+            (
+                "error: maximum authentication attempts exceeded for ",
+                " from ",
+                " port 1 ssh2 [preauth]",
+            ),
+            (
+                "Connection closed by invalid user ",
+                " ",
+                " port 1 [preauth]",
+            ),
+            ("Connection reset by authenticating user ", " ", " port 1"),
+            ("Disconnected from user ", " ", " port 1"),
+        ] {
+            for (position, peer) in [(255, Some(PEER)), (256, None)] {
+                let name = "a".repeat(position - start.len() - before.len());
+                let message = format!("{start}{name}{before}203.0.113.7{after}");
+                assert_eq!(sshd(&message), (peer, peer.map(|_| name)), "{message}");
+                let repeated = format!("message repeated 2 times: [ {message}]");
+                assert_eq!(sshd(&repeated).0, peer, "{repeated}");
+            }
+        }
+        // The first one is real wherever the message was cut.
+        let message = format!(
+            "Received disconnect from 203.0.113.7 port 1:11: {}",
+            "a".repeat(452)
+        );
+        assert_eq!(sshd(&message).0, Some(PEER));
+    }
+
     #[test]
     fn disconnect_messages_do_not_replace_the_address() {
         for forged in [
@@ -464,10 +568,13 @@ mod tests {
             "Received disconnect from 192.0.2.66 port 1:11: x",
             " 192.0.2.66 port 1",
         ] {
-            let message = format!("Received disconnect from 203.0.113.7 port 4242:11: {forged}");
-            assert_eq!(sshd(&message), (Some(PEER), None));
-            let unknown = message.replace("203.0.113.7", "UNKNOWN");
-            assert_eq!(sshd(&unknown), (None, None));
+            for start in ["", "error: "] {
+                let message =
+                    format!("{start}Received disconnect from 203.0.113.7 port 4242:11: {forged}");
+                assert_eq!(sshd(&message), (Some(PEER), None));
+                let unknown = message.replace("203.0.113.7", "UNKNOWN");
+                assert_eq!(sshd(&unknown), (None, None));
+            }
         }
     }
 
@@ -494,6 +601,7 @@ mod tests {
             "Connection from 192.0.2.66 port 1 on 203.0.113.7 port 22",
             "Received disconnect from 203.0.113.7: 11: x from 192.0.2.66 port 1:11: x",
             "Received disconnect from 203.0.113.7 port 1",
+            "error: Received disconnect from 203.0.113.7: 3: x from 192.0.2.66 port 1:3: x",
             "Did not receive identification string from 203.0.113.7 port 1",
         ] {
             assert_eq!(sshd(message), (None, None), "{message}");

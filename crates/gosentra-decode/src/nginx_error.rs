@@ -5,6 +5,11 @@
 //! its path (`%0a`) therefore writes whole lines of its own, with any address.
 //! One line does not show that, so nothing may be blocked because of lines from
 //! this log alone.
+//!
+//! A newline in the output of an application, such as a fatal error of PHP, has
+//! the same effect: nginx adds the real client after the last line, so the first
+//! one can hold a client that somebody sent. It is only recognized if it does not
+//! end the way nginx ends its lines.
 
 use time::PrimitiveDateTime;
 use time::format_description::StaticFormatDescription;
@@ -20,15 +25,16 @@ const TIME: StaticFormatDescription =
 const MAYBE_CUT: usize = 2_000;
 
 const CLIENT: &str = ", client: ";
+const REQUEST: &str = r#", request: ""#;
+const HOST: &str = r#", host: ""#;
 
-const HOST: &str = r#"", host: ""#;
-
-/// What can follow the request, the last one first.
-const AFTER_REQUEST: [&str; 4] = [
-    r#"", referrer: ""#,
+/// What can follow the server, the last one first. All end with a quote.
+const FIELDS: [&str; 5] = [
+    r#", referrer: ""#,
     HOST,
-    r#"", upstream: ""#,
-    r#"", subrequest: ""#,
+    r#", upstream: ""#,
+    r#", subrequest: ""#,
+    REQUEST,
 ];
 
 /// Reads `time [level] pid#tid: *connection message, client: address, server:
@@ -47,20 +53,16 @@ pub(crate) fn decode(line: &str) -> Option<Event> {
     http::number(tid)?;
 
     let text = after_connection(text).unwrap_or(text);
-    let mut event = Event {
+    let is_whole = line.len() < MAYBE_CUT;
+    let (message, event) = is_whole
+        .then(|| split_client(text))
+        .flatten()
+        .unwrap_or((text, Event::default()));
+    Some(Event {
         level: Some(level.to_owned()),
-        ..Event::default()
-    };
-    let message = match text.split_once(CLIENT) {
-        // With a second client, nothing tells which one nginx wrote.
-        Some((message, context)) if !context.contains(CLIENT) && line.len() < MAYBE_CUT => {
-            read_context(context, &mut event);
-            message
-        }
-        _ => text,
-    };
-    event.message = Some(message.to_owned());
-    Some(event)
+        message: Some(message.to_owned()),
+        ..event
+    })
 }
 
 /// The text after `*5 `.
@@ -70,36 +72,77 @@ fn after_connection(text: &str) -> Option<&str> {
     Some(text)
 }
 
-/// Reads what follows `, client: `, up to the first part that is incomplete.
-fn read_context(context: &str, event: &mut Event) -> Option<()> {
-    let (client, rest) = context.split_once(", ")?;
-    event.peer_ip = client.parse().ok();
-    let (_, rest) = rest.split_once(r#", request: ""#)?;
-    let (request, host) = request_and_host(rest.strip_suffix('"')?)?;
+/// Splits the message from what nginx adds, and reads that. There is nothing to
+/// split if it does not look like nginx up to the end of the line.
+fn split_client(text: &str) -> Option<(&str, Event)> {
+    let (message, rest) = text.split_once(CLIENT)?;
+    // With a second client, nothing tells which one nginx wrote.
+    if rest.contains(CLIENT) {
+        return None;
+    }
+    let (client, rest) = rest.split_once(", server: ")?;
+    let (server, fields) = rest.split_at(rest.find(", ").unwrap_or(rest.len()));
+    let fields = without_byte_counts(fields);
+    let is_field = |name: &&str| {
+        fields
+            .strip_prefix(name)
+            .is_some_and(|value| value.ends_with('"'))
+    };
+    if server.contains(' ') || !(fields.is_empty() || FIELDS.iter().any(is_field)) {
+        return None;
+    }
+
+    let mut event = Event::default();
+    // Connections through a unix socket have no address.
+    if client != "unix:" {
+        event.peer_ip = Some(client.parse().ok()?);
+    }
+    let (request, host) = request_and_host(fields).unwrap_or_default();
     if let Some((method, url)) = http::method_and_url(request) {
         event.method = Some(method.to_owned());
         event.url = Some(url.to_owned());
     }
-    event.host = host.filter(|host| !host.is_empty()).map(str::to_owned);
-    Some(())
+    event.host = (!host.is_empty()).then(|| host.to_owned());
+    Some((message, event))
 }
 
-/// Splits `GET / HTTP/1.1", host: "app.example.internal", referrer: "...`. A
-/// name that is there twice, or not in its place, was sent by the client.
-fn request_and_host(mut fields: &str) -> Option<(&str, Option<&str>)> {
-    let mut host = None;
-    for name in AFTER_REQUEST {
-        if let Some((before, value)) = fields.split_once(name) {
-            if AFTER_REQUEST.iter().any(|name| value.contains(name)) {
-                return None;
-            }
-            if name == HOST {
-                host = Some(value);
-            }
-            fields = before;
+/// Drops what the module that proxies other protocols adds: `, bytes from/to
+/// client:0/0, bytes from/to upstream:0/0`.
+fn without_byte_counts(fields: &str) -> &str {
+    let split = || {
+        let (fields, counts) = fields.rsplit_once(", bytes from/to client:")?;
+        let (client, upstream) = counts.split_once(", bytes from/to upstream:")?;
+        for count in [client, upstream] {
+            let (from, to) = count.split_once('/')?;
+            http::number(from)?;
+            http::number(to)?;
         }
+        Some(fields)
+    };
+    split().unwrap_or(fields)
+}
+
+/// The values of `, request: "..."` and `, host: "..."`, empty if they are not
+/// there. A name that is there twice, or not in its place, was sent by the
+/// client. Then nothing tells where the values end.
+fn request_and_host(mut fields: &str) -> Option<(&str, &str)> {
+    let (mut request, mut host) = ("", "");
+    for name in FIELDS {
+        let Some((before, value)) = fields.split_once(name) else {
+            continue;
+        };
+        let value = value.strip_suffix('"')?;
+        if FIELDS.iter().any(|name| value.contains(name)) {
+            return None;
+        }
+        match name {
+            REQUEST => request = value,
+            HOST => host = value,
+            _ => {}
+        }
+        fields = before;
     }
-    Some((fields, host))
+    fields.is_empty().then_some((request, host))
 }
 
 #[cfg(test)]
@@ -261,14 +304,66 @@ mod tests {
                 ", request: \"\u{16}\u{3}\u{1}\", host: \"a\"",
                 [None, None, Some("a")],
             ),
-            // Cut short, by whatever carried the line to us.
-            (r#", request: "GET /x HTTP/1.1", host: "app.exa"#, [None; 3]),
-            (r#", request: "GET /x"#, [None; 3]),
+            // From the module that proxies other protocols.
+            (
+                r#", upstream: "192.0.2.9:80", bytes from/to client:0/0, bytes from/to upstream:12/345"#,
+                [None; 3],
+            ),
+            (
+                ", bytes from/to client:0/0, bytes from/to upstream:12/345",
+                [None; 3],
+            ),
         ] {
             let event = decode(&with_rest(rest));
             assert_eq!(request(&event), expected, "{rest}");
             assert_eq!(event.peer_ip, Some([203, 0, 113, 7].into()));
             assert_eq!(event.message.as_deref(), Some("boom"));
+        }
+    }
+
+    /// The text of an application can hold a client and end at a newline, before
+    /// nginx gets to write the real one.
+    #[test]
+    fn a_line_that_does_not_end_like_one_of_nginx_has_no_client() {
+        for rest in [
+            "server: x in /srv/app/a.php:3",
+            "server: x, in /srv/app/a.php:3",
+            "server:x",
+            "server",
+            "x, server: x",
+            r#"request: "GET /x HTTP/1.1""#,
+            r#"server: x, request: "GET /x HTTP/1.1" in /srv/app/a.php:3"#,
+            r#"server: x, request: "GET /x HTTP/1.1", in /srv/app/a.php:3"#,
+            r#"server: x, request: GET /x HTTP/1.1"#,
+            r#"server: x, other: "y""#,
+            r#"server: x, request: "GET /x HTTP/1.1", host: "app.exa"#,
+            r#"server: x, request: "GET /x"#,
+            r#"server: x, request: ""#,
+            "server: x, bytes from/to client:1/2",
+            "server: x, bytes from/to client:1/2, bytes from/to upstream:3",
+            "server: x, bytes from/to client:1/2, bytes from/to upstream:3/4 in /srv/app/a.php:3",
+        ] {
+            let text = format!("boom, client: 192.0.2.66, {rest}");
+            assert_eq!(
+                decode(&format!("2026/12/29 10:00:00 [error] 12#12: *5 {text}")),
+                Event {
+                    source: "nginx",
+                    kind: "error",
+                    level: Some("error".to_owned()),
+                    message: Some(text),
+                    ..Event::default()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_server_can_be_empty() {
+        let start = "2026/12/29 10:00:00 [error] 12#12: *5 boom, client: 203.0.113.7, server: ";
+        for (rest, url) in [("", None), (r#", request: "GET /x HTTP/1.1""#, Some("/x"))] {
+            let event = decode(&format!("{start}{rest}"));
+            assert_eq!(event.peer_ip, Some([203, 0, 113, 7].into()));
+            assert_eq!(event.url.as_deref(), url);
         }
     }
 

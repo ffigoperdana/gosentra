@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use time::format_description::StaticFormatDescription;
 use time::macros::format_description;
 
-use crate::Event;
+use crate::{Event, event};
 
 const TIME_LOCAL: StaticFormatDescription = format_description!(
     "[day]/[month repr:short]/[year]:[hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
@@ -42,7 +42,7 @@ pub(crate) fn split_client(line: &str) -> Option<(&str, Event)> {
     let status = number(status).filter(|_| status.len() == 3)?;
 
     let mut event = Event {
-        time: Some(time),
+        time: event::in_utc(time),
         status_code: status_code(status),
         ..Event::default()
     };
