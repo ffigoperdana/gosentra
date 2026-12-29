@@ -81,17 +81,19 @@ const FAILED: &str = "failed";
 const RECEIVER_GONE: &str = "receiver_gone";
 const REVOKED: &str = "revoked";
 const SHUTDOWN: &str = "shutdown";
+const TRUNCATED: &str = "truncated";
 const UNACKNOWLEDGED: &str = "unacknowledged";
 const UNDECODABLE: &str = "undecodable";
 
 /// Every `reason` that `gosentra_events_dropped_total` can have from here.
-pub const DROP_REASONS: [&str; 8] = [
+pub const DROP_REASONS: [&str; 9] = [
     DRAIN_LIMIT,
     FAILED,
     MALFORMED,
     RECEIVER_GONE,
     REVOKED,
     SHUTDOWN,
+    TRUNCATED,
     UNACKNOWLEDGED,
     UNDECODABLE,
 ];
@@ -115,6 +117,10 @@ pub(crate) enum SessionError {
     DrainLimit,
     #[error("the event receiver is gone")]
     ReceiverGone,
+    /// A stock agent gives up a message, and with it the connection, if it
+    /// cannot send all of it within 30 seconds.
+    #[error("the connection ended within a message")]
+    Truncated,
     #[error("invalid frame")]
     Frame(#[from] ProtoError),
     #[error("message without agent id")]
@@ -211,6 +217,7 @@ impl SessionError {
             Self::Cut => SHUTDOWN,
             Self::ReceiverGone => RECEIVER_GONE,
             Self::DrainLimit => DRAIN_LIMIT,
+            Self::Truncated => TRUNCATED,
             _ if self.is_unopened_message() => UNDECODABLE,
             _ => FAILED,
         }
@@ -221,7 +228,8 @@ impl SessionError {
     fn is_unopened_message(&self) -> bool {
         matches!(
             self,
-            Self::Frame(_)
+            Self::Truncated
+                | Self::Frame(_)
                 | Self::MissingAgentId
                 | Self::AgentIdChanged(_)
                 | Self::Undecodable { .. }
@@ -644,13 +652,13 @@ impl Service {
             *left = left.saturating_sub(waiting_since.elapsed());
             match read {
                 Ok(read) => match read? {
-                    0 => return Ok(()),
+                    0 => return frames.finish(),
                     read if is_draining => drained += read,
                     _ => {}
                 },
                 Err(_) if !is_draining => return Err(SessionError::Idle),
                 Err(_) if drain_left.is_zero() => return Err(SessionError::DrainLimit),
-                Err(_) => return Ok(()),
+                Err(_) => return frames.finish(),
             }
         }
     }
@@ -665,11 +673,6 @@ impl Service {
         err: &SessionError,
     ) {
         let reason = err.drop_reason();
-        if matches!(err, SessionError::DrainLimit) || err.is_unopened_message() {
-            // How many events were lost is not known, but that some may be has
-            // to show.
-            self.count_dropped_event(reason);
-        }
         // A copy, because an older session of the agent may still be drained,
         // and because these messages have not been received properly.
         let mut window = *agent.window();
@@ -683,6 +686,14 @@ impl Service {
             {
                 self.count_dropped_event(reason);
             }
+        }
+        if matches!(err, SessionError::DrainLimit)
+            || err.is_unopened_message()
+            || frames.finish().is_err()
+        {
+            // How many events were lost is not known, but that some may be has
+            // to show.
+            self.count_dropped_event(reason);
         }
     }
 
@@ -847,6 +858,15 @@ impl FrameReader {
     /// The next frame of those that have been read completely.
     fn take(&mut self) -> Result<Option<Bytes>, ProtoError> {
         split_frame(&mut self.buf)
+    }
+
+    /// Checks that nothing is left once no more data comes.
+    fn finish(&self) -> Result<(), SessionError> {
+        if self.buf.is_empty() {
+            Ok(())
+        } else {
+            Err(SessionError::Truncated)
+        }
     }
 
     /// Waits for more data and returns its size, which is 0 once the peer has
