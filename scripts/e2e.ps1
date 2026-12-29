@@ -17,6 +17,16 @@ function Assert-LastExitCode([string]$Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step failed with exit code $LASTEXITCODE" }
 }
 
+# Runs one command that saves evidence. A failure is only reported, so that it
+# cannot hide the verdict of the run.
+function Save-Log([string]$Name, [scriptblock]$Save) {
+    try {
+        & $Save
+        if ($LASTEXITCODE -ne 0) { Write-Host "e2e: saving $Name failed with exit code $LASTEXITCODE" }
+    }
+    catch { Write-Host "e2e: saving $Name failed: $_" }
+}
+
 $code = 1
 try {
     # Containers left by an interrupted run would still use the files in .out.
@@ -41,15 +51,21 @@ try {
         Start-Sleep -Seconds 3
     }
 
+    # Saved before the runner is judged: `down -v` below destroys the evidence of
+    # a failed run.
+    docker @compose logs --no-log-prefix runner
+    Save-Log 'compose.log' {
+        docker @compose logs --no-color | Out-File (Join-Path $out 'compose.log') -Encoding utf8
+    }
+    Save-Log 'ossec.log' {
+        docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log')
+    }
+
     # The loop also ends if `docker inspect` fails, and the exit code of a
     # container that is still running reads as 0.
     $state = docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' $runner
     if ("$state" -match '^exited (\d+)$') { $runnerCode = [int]$Matches[1] }
     else { throw "the runner has not finished, its state is '$state'" }
-
-    docker @compose logs --no-log-prefix runner
-    docker @compose logs --no-color | Out-File (Join-Path $out 'compose.log') -Encoding utf8
-    docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log')
 
     # firewall-drop logs the address before it calls iptables, so check 4 passes
     # even if the block fails.
