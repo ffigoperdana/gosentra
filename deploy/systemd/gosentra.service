@@ -1,0 +1,21 @@
+[Unit]
+Description=GoSentra manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/gosentra serve --data-dir /var/lib/gosentra
+User=gosentra
+Group=gosentra
+MemoryMax=256M
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/gosentra
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
