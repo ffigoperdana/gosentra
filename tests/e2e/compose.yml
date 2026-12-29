@@ -1,0 +1,40 @@
+# A real Wazuh agent against gosentra. Run with scripts/e2e.ps1, which creates
+# the files under .out/. No port is published to the host.
+
+name: gosentra-e2e
+
+services:
+  gosentra:
+    image: gosentra:dev
+    mem_limit: 256m
+    command:
+      - serve
+      - --data-dir=/data
+      - --spike-api-addr=0.0.0.0:8440
+      - --enroll-password-file=/run/enroll.pass
+      - --probe-rsync-no-data
+      - --dump-frames-dir=/out/frames
+    volumes:
+      - ./.out/enroll.pass:/run/enroll.pass:ro
+      - ./.out:/out
+      - ./.out/data:/data
+
+  agent:
+    build: ./agent
+    hostname: e2e-agent
+    cap_add: [NET_ADMIN]
+    depends_on: [gosentra]
+    volumes:
+      - testlogs:/var/log/test
+      - ossec-logs:/var/ossec/logs
+
+  runner:
+    build: ./runner
+    depends_on: [gosentra, agent]
+    volumes:
+      - testlogs:/var/log/test
+      - ossec-logs:/ossec-logs:ro
+
+volumes:
+  testlogs:
+  ossec-logs:
