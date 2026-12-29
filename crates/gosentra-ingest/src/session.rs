@@ -11,10 +11,12 @@
 //! 4. *Draining*, once a newer connection takes over, the server stops or
 //!    writing fails. Nothing is answered any more and the connection is closed
 //!    for writing, which makes the agent close it. What it has sent by then is
-//!    still read and queued, because it will not send that again.
+//!    still read and queued, because it will not send that again. There are
+//!    limits, so that a peer that does not close cannot keep its successor out.
 //!
 //! Nothing is drained if the agent is revoked, sends something that cannot be
-//! opened, or if the receiver of the events is gone.
+//! opened, or if the receiver of the events is gone. The events that this or a
+//! limit throws away are counted as far as they have been read.
 
 use std::io;
 use std::net::SocketAddr;
@@ -65,6 +67,9 @@ const READ_CHUNK: usize = 8192;
 const DRAIN_QUIET: Duration = Duration::from_secs(1);
 /// It also ends after this many bytes, if the agent just goes on.
 const DRAIN_BYTES: usize = 8 << 20;
+/// Or after waiting this long for data altogether. Anything that arrives
+/// restarts [`DRAIN_QUIET`], even a ping, which needs no key.
+const DRAIN_WAIT: Duration = Duration::from_secs(10);
 
 /// Why a connection ended, other than the agent closing it.
 #[derive(Debug, Error)]
@@ -145,13 +150,41 @@ impl SessionError {
             Self::Revoked => "revoked",
             Self::Cut => "shutdown",
             Self::ReceiverGone => "receiver_gone",
+            Self::DrainLimit => "drain_limit",
+            _ if self.is_unopened_message() => "undecodable",
             _ => "failed",
         }
+    }
+
+    /// Whether the connection ended because of a message that is not known to be
+    /// from its agent.
+    fn is_unopened_message(&self) -> bool {
+        matches!(
+            self,
+            Self::Frame(_)
+                | Self::MissingAgentId
+                | Self::AgentIdChanged(_)
+                | Self::Undecodable { .. }
+        )
     }
 }
 
 fn count_dropped_event(reason: &'static str) {
     metrics::counter!("gosentra_events_dropped_total", "reason" => reason).increment(1);
+}
+
+/// Whether an event is lost with a message. One that does not parse counts.
+fn is_event(payload: &[u8]) -> bool {
+    if parse_control(payload).is_some() {
+        return false;
+    }
+    match parse_event(payload) {
+        Ok(event) if event.mq == RSYNC_QUEUE => {
+            let message = parse_rsync(event.message);
+            matches!(message, Ok(RsyncMsg::State { .. }) | Err(_))
+        }
+        _ => true,
+    }
 }
 
 fn count_replayed() {
@@ -162,6 +195,8 @@ fn count_replayed() {
 pub(crate) struct Session {
     pub(crate) agent: Arc<Agent>,
     pub(crate) peer: SocketAddr,
+    /// When the first valid message was read.
+    pub(crate) connected_at: OffsetDateTime,
     keepalive: Mutex<Option<Keepalive>>,
     outbound: mpsc::UnboundedSender<Queued>,
     outbound_room: Arc<Semaphore>,
@@ -197,6 +232,7 @@ impl Session {
         let (outbound, queued) = mpsc::unbounded_channel();
         let session = Session {
             peer,
+            connected_at: OffsetDateTime::now_utc(),
             keepalive: Mutex::default(),
             outbound,
             outbound_room: Arc::new(Semaphore::new(OUTBOUND_BYTES)),
@@ -314,9 +350,13 @@ impl Service {
             Err(err) => {
                 if matches!(err, SessionError::Replayed { .. }) {
                     count_replayed();
-                } else if parse_control(&first.payload).is_none() {
+                    return Err(err);
+                }
+                if is_event(&first.payload) {
                     count_dropped_event(err.drop_reason());
                 }
+                self.count_unhandled(&mut frames, &session.agent, &err)
+                    .await;
                 return Err(err);
             }
         };
@@ -332,6 +372,9 @@ impl Service {
         let result = self.read_messages(&mut frames, &session, first).await;
 
         session.stop.cancel();
+        if let Err(err) = &result {
+            self.count_unhandled(&mut frames, agent, err).await;
+        }
         let _ = writer.await;
         // The connection is closed before its successor goes on.
         drop(frames);
@@ -479,6 +522,7 @@ impl Service {
         self.handle(session, first).await?;
         // Only runs while the session waits for the agent, not for the queue.
         let mut idle_left = self.idle_timeout;
+        let mut drain_left = DRAIN_WAIT;
         let mut drained = 0;
         loop {
             while let Some(frame) = frames.take()? {
@@ -499,10 +543,14 @@ impl Service {
             }
 
             let is_draining = session.stop.is_cancelled();
-            if drained >= DRAIN_BYTES {
+            if drained >= DRAIN_BYTES || drain_left.is_zero() {
                 return Err(SessionError::DrainLimit);
             }
-            let patience = if is_draining { DRAIN_QUIET } else { idle_left };
+            let patience = if is_draining {
+                DRAIN_QUIET.min(drain_left)
+            } else {
+                idle_left
+            };
             let waiting_since = Instant::now();
             let read = tokio::select! {
                 biased;
@@ -510,14 +558,52 @@ impl Service {
                 () = session.stop.cancelled(), if !is_draining => continue,
                 read = timeout(patience, frames.fill()) => read,
             };
+            let left = if is_draining {
+                &mut drain_left
+            } else {
+                &mut idle_left
+            };
+            *left = left.saturating_sub(waiting_since.elapsed());
             match read {
                 Ok(read) => match read? {
                     0 => return Ok(()),
                     read if is_draining => drained += read,
-                    _ => idle_left = idle_left.saturating_sub(waiting_since.elapsed()),
+                    _ => {}
                 },
-                Err(_) if is_draining => return Ok(()),
-                Err(_) => return Err(SessionError::Idle),
+                Err(_) if !is_draining => return Err(SessionError::Idle),
+                Err(_) if drain_left.is_zero() => return Err(SessionError::DrainLimit),
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
+    /// Counts the events that are thrown away because the connection ends with
+    /// `err`, except the one that was being handled. Those that have not been
+    /// read from the socket yet cannot be counted.
+    async fn count_unhandled(
+        &self,
+        frames: &mut FrameReader,
+        agent: &Arc<Agent>,
+        err: &SessionError,
+    ) {
+        let reason = err.drop_reason();
+        if matches!(err, SessionError::DrainLimit) || err.is_unopened_message() {
+            // How many events were lost is not known, but that some may be has
+            // to show.
+            count_dropped_event(reason);
+        }
+        // A copy, because an older session of the agent may still be drained,
+        // and because these messages have not been received properly.
+        let mut window = *agent.window();
+        while let Ok(Some(frame)) = frames.take() {
+            if frame == PING {
+                continue;
+            }
+            if let Ok(message) = self.open(&frame, Some(agent)).await
+                && window.accept(message.seq)
+                && is_event(&message.payload)
+            {
+                count_dropped_event(reason);
             }
         }
     }
@@ -828,6 +914,20 @@ mod tests {
         assert!(!registry.restart_counter(&replay, 7));
         assert_eq!(agent.window().highest(), 50_001);
         assert!(replay.stop.is_cancelled() && !session.stop.is_cancelled());
+    }
+
+    /// Until then it may be anybody with an old recording.
+    #[tokio::test]
+    async fn waiting_connection_is_listed_once_its_counter_is_accepted() {
+        let (_dir, _agents, agent) = enrolled().await;
+        assert!(agent.window().accept(50_000));
+        let registry = Arc::<Registry>::default();
+        let (session, _guard) = guarded(&registry, &agent);
+        assert_eq!(registry.claim(&session, 7).first, First::Refused);
+        assert!(registry.infos().is_empty());
+
+        assert!(registry.restart_counter(&session, 7));
+        assert_eq!(registry.infos().len(), 1);
     }
 
     #[tokio::test]

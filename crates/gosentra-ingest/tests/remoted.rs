@@ -429,15 +429,19 @@ async fn zero_length_frame_closes() {
 
 #[tokio::test]
 async fn zlib_bomb_closes() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let mut server = start().await;
     let mut agent = server.start_agent().await;
-    let bomb = agent.seal_bomb();
-    agent.send_raw_frame(&bomb).await;
-    // Not even what follows it is looked at.
-    agent.send(LOG).await;
+    let mut frames = BytesMut::new();
+    write_frame(&agent.seal_bomb(), &mut frames).unwrap();
+    // Not taken any more.
+    write_frame(&agent.seal(LOG), &mut frames).unwrap();
+    agent.write_bytes(&frames).await;
     assert_eq!(agent.recv().await, None);
     server.wait_until_offline().await;
     server.assert_no_event();
+    assert_eq!(dropped_events(&recorder, "undecodable"), 2);
 }
 
 #[tokio::test]
@@ -557,14 +561,21 @@ async fn lines_survive_replacement() {
     let mut first = server.start_blocked_agent(500).await;
     first.wait_until_received().await;
 
-    let mut second = server.connect().await;
-    second.send(STARTUP).await;
+    // Gives way before it gets a reply. Its lines are lost.
+    let mut interim = server.connect().await;
+    send_lines(&mut interim, 1000..1002).await;
     // Closes for writing at once, although nothing takes events yet.
     assert_eq!(first.recv().await, None);
     drop(first);
+    let mut second = server.connect().await;
+    second.send(STARTUP).await;
+    assert_eq!(interim.recv().await, None);
     assert_silent(&mut second).await;
 
-    server.assert_next_lines(0..500).await;
+    server.assert_next_lines(0..250).await;
+    // Waiting for the queue does not use up the time to drain.
+    let_time_pass(Duration::from_secs(11)).await;
+    server.assert_next_lines(250..500).await;
     assert_eq!(second.recv().await.as_deref(), Some(ACK));
     send_lines(&mut second, 500..501).await;
     server.assert_next_lines(500..501).await;
@@ -591,6 +602,8 @@ async fn replaced_connection_that_stays_open_is_closed_after_a_second() {
 
 #[tokio::test]
 async fn replaced_connection_that_keeps_sending_is_closed_after_8_mib() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let server = start().await;
     let mut first = server.start_agent().await;
     let mut pings = BytesMut::new();
@@ -610,6 +623,58 @@ async fn replaced_connection_that_keeps_sending_is_closed_after_8_mib() {
     timeout(Duration::from_secs(30), flood).await.unwrap();
     assert!(sent >= 8 << 20, "closed after {sent} bytes");
     assert_eq!(second.recv().await.as_deref(), Some(ACK));
+    // How much was lost is not known.
+    assert_eq!(dropped_events(&recorder, "drain_limit"), 1);
+}
+
+/// While the agent is offline, its recorded startup is accepted. What follows
+/// needs no key either, and must not keep the agent itself out.
+#[tokio::test]
+async fn replayer_cannot_lock_an_agent_out() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start().await;
+    let mut agent = server.connect().await;
+    let startup = agent.seal(STARTUP);
+    agent.send_raw_frame(&startup).await;
+    assert_eq!(agent.recv().await.as_deref(), Some(ACK));
+    let lines: Vec<_> = (0..60).map(|_| agent.seal(LOG)).collect();
+    for line in &lines {
+        agent.send_raw_frame(line).await;
+        server.next_event().await;
+    }
+    server.go_offline(agent).await;
+    let mut replayer = server.connect().await;
+    replayer.send_raw_frame(&startup).await;
+    assert_eq!(replayer.recv().await.as_deref(), Some(ACK));
+
+    let reconnected_at = tokio::time::Instant::now();
+    let mut agent = server.connect().await;
+    agent.send(STARTUP).await;
+    assert_eq!(replayer.recv().await, None);
+    let mut reply = None;
+    for line in &lines {
+        let mut frames = BytesMut::new();
+        write_frame(b"#ping", &mut frames).unwrap();
+        write_frame(line, &mut frames).unwrap();
+        // Fails once the server has closed the connection.
+        let _ = replayer.try_write_bytes(&frames).await;
+        tokio::select! {
+            // The line has been read, so the time that passes now counts.
+            _ = server.next_event() => {}
+            ack = agent.recv() => {
+                reply = ack;
+                break;
+            }
+        }
+        let_time_pass(Duration::from_millis(300)).await;
+    }
+    let waited = reconnected_at.elapsed();
+    let expected = Duration::from_secs(10)..Duration::from_secs(15);
+    assert!(expected.contains(&waited), "closed after {waited:?}");
+    assert_eq!(reply.as_deref(), Some(ACK));
+    assert_eq!(server.session().peer, agent.local_addr());
+    assert_eq!(dropped_events(&recorder, "drain_limit"), 1);
 }
 
 #[tokio::test]
@@ -628,7 +693,8 @@ async fn replaced_session_gets_no_messages() {
     );
 }
 
-/// Without the ack, an agent keeps its lines in its log files.
+/// Without the ack, an agent keeps its lines in its log files. It is there all
+/// the same, so it is listed.
 #[tokio::test]
 async fn full_queue_withholds_the_startup_ack() {
     for event in [LOG, RSYNC_STATE] {
@@ -639,16 +705,29 @@ async fn full_queue_withholds_the_startup_ack() {
             assert_next_reply_is_pong(&mut busy).await;
         }
 
+        let before = OffsetDateTime::now_utc();
         let mut agent = server.connect().await;
         agent.send(STARTUP).await;
         assert_silent(&mut agent).await;
-        assert_eq!(server.handle.sessions().len(), 1);
+        let sessions = server.handle.sessions();
+        let peers: Vec<_> = sessions.iter().map(|session| session.peer).collect();
+        assert_eq!(peers, [agent.local_addr(), busy.local_addr()]);
+        let waiting = &sessions[0];
+        assert_eq!(&*waiting.agent_id, "001");
+        assert!(waiting.connected_at >= before && waiting.last_seen_at >= before);
+        assert_eq!(
+            server.handle.send("001", b"hi".to_vec()),
+            Err(SendError::NotConnected)
+        );
 
         for _ in 0..SMALL_QUEUE_EVENTS {
             server.next_event().await;
         }
         assert_eq!(agent.recv().await.as_deref(), Some(ACK));
-        assert_eq!(server.handle.sessions().len(), 2);
+        let sessions = server.handle.sessions();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].connected_at, waiting.connected_at);
+        server.handle.send("001", b"hi".to_vec()).unwrap();
     }
 }
 
@@ -768,7 +847,7 @@ async fn replacing_an_agent_during_its_reconnect_leaves_no_session() {
     // Closes at once, although the queue is still full.
     assert_eq!(second.recv().await, None);
     server.wait_until_offline().await;
-    assert_eq!(dropped_events(&recorder, "revoked"), 1);
+    assert_eq!(dropped_events(&recorder, "revoked"), 13);
     server.assert_next_lines(0..SMALL_QUEUE_EVENTS).await;
     server.assert_no_event();
 }
@@ -781,14 +860,44 @@ async fn sessions_end_when_the_event_receiver_is_gone() {
     let mut idle = server.connect_as_new("web02").await;
     idle.send(STARTUP).await;
     assert_eq!(idle.recv().await.as_deref(), Some(ACK));
-    let mut blocked = server.start_blocked_agent(8).await;
+    let mut blocked = server.start_blocked_agent(20).await;
     server.events.close();
 
     assert_eq!(idle.recv().await, None);
     assert_eq!(blocked.recv().await, None);
     server.wait_until_offline().await;
-    assert_eq!(dropped_events(&recorder, "receiver_gone"), 1);
+    assert_eq!(dropped_events(&recorder, "receiver_gone"), 13);
     server.assert_refused().await;
+}
+
+/// The session has read all of this, and waits for room for the last line.
+#[tokio::test]
+async fn only_events_count_as_lost() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start_with(small_queue).await;
+    let mut agent = server.start_agent().await;
+    let line = agent.seal(LOG);
+    let queued = (0..SMALL_QUEUE_EVENTS).map(|_| agent.seal(LOG));
+    let mut messages: Vec<_> = queued.collect();
+    messages.extend([line.clone(), line, b"#ping".to_vec()]);
+    let payloads = [KEEPALIVE, RSYNC_GLOBAL, RSYNC_STATE, b"1:/no-separator"];
+    messages.extend(payloads.map(|payload| agent.seal(payload)));
+    let mut frames = BytesMut::new();
+    for message in &messages {
+        write_frame(message, &mut frames).unwrap();
+    }
+    agent.write_bytes(&frames).await;
+    server
+        .wait_until("the queue is full", |server| {
+            server.events.len() == SMALL_QUEUE_EVENTS
+        })
+        .await;
+
+    server.events.close();
+    server.wait_until_offline().await;
+    // The line, the state row and the one that does not parse.
+    assert_eq!(dropped_events(&recorder, "receiver_gone"), 3);
 }
 
 #[tokio::test]
@@ -1429,7 +1538,7 @@ async fn shutdown_closes_a_waiting_connection_without_an_ack() {
     let mut server = start_with(small_queue).await;
     let busy = server.start_busy_neighbor().await;
     let mut waiting = server.connect().await;
-    waiting.send(LOG).await;
+    send_lines(&mut waiting, 0..2).await;
     assert_silent(&mut waiting).await;
 
     server.shutdown.cancel();
@@ -1437,7 +1546,7 @@ async fn shutdown_closes_a_waiting_connection_without_an_ack() {
     drop(busy);
     server.assert_next_lines(0..8).await;
     server.assert_no_more_events().await;
-    assert_eq!(dropped_events(&recorder, "unacknowledged"), 1);
+    assert_eq!(dropped_events(&recorder, "unacknowledged"), 2);
 }
 
 /// Nothing takes events, so the session cannot be drained.
@@ -1466,7 +1575,7 @@ async fn shutdown_cuts_sessions_after_5_seconds() {
     let log = fs::read_to_string(&log).unwrap();
     assert!(log.contains("cut before they were drained"), "{log}");
     assert!(log.contains("sessions=1"), "{log}");
-    assert_eq!(dropped_events(&recorder, "shutdown"), 1);
+    assert_eq!(dropped_events(&recorder, "shutdown"), 13);
     server.assert_next_lines(0..SMALL_QUEUE_EVENTS).await;
     server.assert_no_more_events().await;
 }

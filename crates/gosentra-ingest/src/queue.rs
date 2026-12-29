@@ -128,6 +128,7 @@ async fn take(semaphore: &Arc<Semaphore>, permits: u32) -> OwnedSemaphorePermit 
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
     use std::time::Duration;
 
     use tokio::time::timeout;
@@ -169,6 +170,17 @@ mod tests {
         ];
         assert!(try_room(&queue, &stuck, 0).await.is_none());
         assert!(try_room(&queue, &other, 512).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn agent_waiting_for_its_share_leaves_the_total_to_others() {
+        let queue = queue(1536, 1024);
+        let (stuck, other) = (AgentShare::default(), AgentShare::default());
+        let _room = try_room(&queue, &stuck, 512).await.unwrap();
+        let mut waiting = pin!(queue.room(&stuck, 0));
+        let waited = timeout(Duration::from_millis(100), waiting.as_mut()).await;
+        assert!(waited.is_err());
+        assert!(try_room(&queue, &other, 0).await.is_some());
     }
 
     #[tokio::test]

@@ -52,15 +52,17 @@ pub enum SendError {
     TooLarge,
 }
 
-/// A connected agent, or one whose last messages are still being read.
+/// A connected agent. It may still be waiting for the reply to its first
+/// message, or be gone while its last messages are read. In either case nothing
+/// can be sent to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
     pub agent_id: Arc<str>,
     pub peer: SocketAddr,
+    /// When the connection turned out to be from the agent.
     pub connected_at: OffsetDateTime,
     /// When the newest message from the agent was read. It may have come over
-    /// a newer connection that has no session yet, so an agent that keeps trying
-    /// to reconnect is seen as well.
+    /// a newer connection, which waits for this one to be drained.
     pub last_seen_at: OffsetDateTime,
     /// What the agent last reported about itself on this connection.
     pub keepalive: Option<Keepalive>,
@@ -175,7 +177,7 @@ impl RemotedHandle {
         }
     }
 
-    /// All sessions, sorted by agent id as text.
+    /// All connected agents, sorted by id as text.
     pub fn sessions(&self) -> Vec<SessionInfo> {
         self.registry.infos()
     }
@@ -191,18 +193,16 @@ pub(crate) struct Registry(Mutex<Connections>);
 struct Connections {
     /// The sessions. One that is being drained stays until that is done, and
     /// until then no other can follow it.
-    current: BTreeMap<Arc<str>, Registered>,
+    current: BTreeMap<Arc<str>, Arc<Session>>,
     /// The newest connection that waits to become the session.
     waiting: BTreeMap<Arc<str>, Waiting>,
 }
 
-struct Registered {
-    session: Arc<Session>,
-    connected_at: OffsetDateTime,
-}
-
 struct Waiting {
     session: Arc<Session>,
+    /// Whether its first message has been accepted. If not, that may be an old
+    /// recording, and the connection waits for a counter reset to be found.
+    is_accepted: bool,
     /// The counters of the first messages that came in while the current
     /// session was being drained. They are higher than those of the messages
     /// still to be read from it, which the agent's window would refuse after
@@ -238,7 +238,7 @@ impl Registry {
         let agent = &session.agent;
         let mut connections = self.lock();
         let Connections { current, waiting } = &mut *connections;
-        let older = current.get(&agent.id).map(|older| older.session.clone());
+        let older = current.get(&agent.id).cloned();
         let newest = waiting.get(&agent.id);
         let is_live = older.is_some() || newest.is_some();
         let mut unrecorded = newest
@@ -275,6 +275,7 @@ impl Registry {
         }
         let newest = Waiting {
             session: session.clone(),
+            is_accepted: first != First::Refused,
             unrecorded,
         };
         if let Some(replaced) = waiting.insert(agent.id.clone(), newest) {
@@ -287,13 +288,15 @@ impl Registry {
     /// its first message was refused. Returns `false` if a newer connection has
     /// taken over, which did not need that.
     pub(crate) fn restart_counter(&self, session: &Arc<Session>, seq: u64) -> bool {
-        let connections = self.lock();
-        let newest = connections.waiting.get(&session.agent.id);
-        let is_newest = newest.is_some_and(|newest| Arc::ptr_eq(&newest.session, session));
-        if is_newest {
-            *session.agent.window() = ReplayWindow::starting_at(seq);
+        let mut connections = self.lock();
+        match connections.waiting.get_mut(&session.agent.id) {
+            Some(newest) if Arc::ptr_eq(&newest.session, session) => {
+                *session.agent.window() = ReplayWindow::starting_at(seq);
+                newest.is_accepted = true;
+                true
+            }
+            _ => false,
         }
-        is_newest
     }
 
     /// Makes `session`, which has claimed its place with `seq`, the agent's
@@ -320,11 +323,8 @@ impl Registry {
                 is_live: true,
             });
         }
-        let registered = Registered {
-            session: session.clone(),
-            connected_at: OffsetDateTime::now_utc(),
-        };
-        let older = connections.current.insert(agent.id.clone(), registered);
+        let current = &mut connections.current;
+        let older = current.insert(agent.id.clone(), session.clone());
         debug_assert!(older.is_none(), "the older session has not ended");
         Ok(())
     }
@@ -334,36 +334,35 @@ impl Registry {
         let agent_id = &session.agent.id;
         let mut connections = self.lock();
         let Connections { current, waiting } = &mut *connections;
-        let is_current = |current: &Registered| Arc::ptr_eq(&current.session, session);
-        if current.get(agent_id).is_some_and(is_current) {
+        let is_it = |found: &Arc<Session>| Arc::ptr_eq(found, session);
+        if current.get(agent_id).is_some_and(is_it) {
             current.remove(agent_id);
         }
-        let is_waiting = |waiting: &Waiting| Arc::ptr_eq(&waiting.session, session);
-        if waiting.get(agent_id).is_some_and(is_waiting) {
+        let newest = waiting.get(agent_id).map(|newest| &newest.session);
+        if newest.is_some_and(is_it) {
             waiting.remove(agent_id);
         }
     }
 
     fn session(&self, agent_id: &str) -> Option<Arc<Session>> {
-        let connections = self.lock();
-        let current = connections.current.get(agent_id);
-        current.map(|current| current.session.clone())
+        self.lock().current.get(agent_id).cloned()
     }
 
-    fn infos(&self) -> Vec<SessionInfo> {
+    pub(crate) fn infos(&self) -> Vec<SessionInfo> {
         let connections = self.lock();
-        let infos = connections.current.values().map(|current| {
-            let Registered {
-                session,
-                connected_at,
-            } = current;
-            SessionInfo {
-                agent_id: session.agent.id.clone(),
-                peer: session.peer,
-                connected_at: *connected_at,
-                last_seen_at: session.agent.last_seen_at().unwrap_or(*connected_at),
-                keepalive: session.keepalive(),
-            }
+        let Connections { current, waiting } = &*connections;
+        let accepted = waiting.iter().filter(|(_, newest)| newest.is_accepted);
+        let mut shown: BTreeMap<_, _> = accepted
+            .map(|(agent_id, newest)| (agent_id, &newest.session))
+            .collect();
+        // An agent that has a session is shown with that.
+        shown.extend(current);
+        let infos = shown.into_values().map(|session| SessionInfo {
+            agent_id: session.agent.id.clone(),
+            peer: session.peer,
+            connected_at: session.connected_at,
+            last_seen_at: session.agent.last_seen_at().unwrap_or(session.connected_at),
+            keepalive: session.keepalive(),
         });
         infos.collect()
     }
@@ -372,8 +371,8 @@ impl Registry {
     /// number.
     fn cut_all(&self) -> usize {
         let connections = self.lock();
-        for current in connections.current.values() {
-            current.session.cut.cancel();
+        for session in connections.current.values() {
+            session.cut.cancel();
         }
         connections.current.len()
     }

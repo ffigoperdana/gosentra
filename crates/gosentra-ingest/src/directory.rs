@@ -51,7 +51,8 @@ impl Agent {
 
     /// Notes a message that is genuine and not a replay.
     pub(crate) fn seen(&self, at: OffsetDateTime) {
-        *self.last_seen() = Some(at);
+        let mut last_seen_at = self.last_seen();
+        *last_seen_at = (*last_seen_at).max(Some(at));
     }
 
     /// `None` until the first message since the server started.
@@ -233,6 +234,24 @@ pub(crate) mod tests {
         assert_eq!(new.key.as_str(), key.derived().as_str());
         assert!(!new.revoked.is_cancelled());
         assert!(!directory.get("002").unwrap().revoked.is_cancelled());
+    }
+
+    /// Two connections of an agent can be read at the same time.
+    #[tokio::test]
+    async fn last_seen_at_does_not_go_back() {
+        let (_dir, store, directory) = directory().await;
+        let token = token(&store, None).await;
+        directory.enroll(Some(&token), "web01").await.unwrap();
+        let agent = directory.get("001").unwrap();
+        assert_eq!(agent.last_seen_at(), None);
+
+        let now = OffsetDateTime::now_utc();
+        agent.seen(now);
+        agent.seen(now - Duration::from_secs(1));
+        assert_eq!(agent.last_seen_at(), Some(now));
+        let later = now + Duration::from_secs(1);
+        agent.seen(later);
+        assert_eq!(agent.last_seen_at(), Some(later));
     }
 
     #[tokio::test]
