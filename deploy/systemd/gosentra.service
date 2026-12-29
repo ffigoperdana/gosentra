@@ -3,8 +3,16 @@ Description=GoSentra manager
 After=network-online.target
 Wants=network-online.target
 
+# Before the first start, as root, create the user and a password file that
+# only root and the service can read:
+#   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin gosentra
+#   install -d -m 0750 -o root -g gosentra /etc/gosentra
+#   install -m 0640 -o root -g gosentra /dev/null /etc/gosentra/enroll.pass
+# Then put the enrollment password, without spaces, on the first line of that
+# file with an editor. The service does not start without it. systemd creates
+# /var/lib/gosentra itself.
 [Service]
-ExecStart=/usr/local/bin/gosentra serve --data-dir /var/lib/gosentra
+ExecStart=/usr/local/bin/gosentra serve --data-dir /var/lib/gosentra --enroll-password-file /etc/gosentra/enroll.pass
 User=gosentra
 Group=gosentra
 MemoryMax=256M
@@ -14,7 +22,8 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/gosentra
+StateDirectory=gosentra
+StateDirectoryMode=0700
 LimitNOFILE=65536
 
 [Install]
