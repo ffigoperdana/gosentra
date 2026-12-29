@@ -397,13 +397,16 @@ dependencies = [
 name = "gosentra-ingest"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "gosentra-proto",
+ "hex",
  "rand",
  "rcgen",
  "regex",
  "rustls",
  "subtle",
  "tempfile",
+ "thiserror",
  "tokio",
  "tokio-rustls",
  "tokio-util",

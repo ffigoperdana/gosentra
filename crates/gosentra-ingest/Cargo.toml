@@ -5,11 +5,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes = "1.12.2"
 gosentra-proto = { path = "../gosentra-proto" }
+hex = "0.4.3"
 rand = "0.10.5"
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 subtle = "2.6.1"
+thiserror = "2.0.27"
 tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-util = "0.7.20"
@@ -18,4 +21,4 @@ tracing = "0.1.45"
 [dev-dependencies]
 regex = "1.13.2"
 tempfile = "3.27.0"
-tokio = { version = "1.55.1", features = ["rt-multi-thread"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "test-util"] }

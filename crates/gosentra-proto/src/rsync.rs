@@ -63,13 +63,17 @@ struct Clear {
     id: i64,
 }
 
-/// Parses the message part of an rsync event.
+/// Parses the message part of an rsync event. The component of the result is
+/// always safe to pass to [`crate::control::dbsync_reply`].
 pub fn parse_rsync(message: &[u8]) -> Result<RsyncMsg, ProtoError> {
     let Wire {
         component,
         kind,
         data,
     } = serde_json::from_slice(message).map_err(|_| ProtoError::Malformed("rsync message"))?;
+    if !is_component(&component) {
+        return Err(ProtoError::Malformed("rsync component"));
+    }
 
     Ok(match kind.as_str() {
         "integrity_check_global" => {
@@ -130,6 +134,15 @@ pub fn parse_rsync(message: &[u8]) -> Result<RsyncMsg, ProtoError> {
     })
 }
 
+/// The component ends up in the header of a `dbsync` reply, so only
+/// `[A-Za-z0-9_-]+` is allowed.
+fn is_component(component: &str) -> bool {
+    !component.is_empty()
+        && component
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 fn parse_data<T: DeserializeOwned>(data: Value) -> Result<T, ProtoError> {
     serde_json::from_value(data).map_err(|_| ProtoError::Malformed("rsync data"))
 }
@@ -161,5 +174,22 @@ mod tests {
     fn rejects_unknown_type_and_bad_json() {
         assert!(parse_rsync(br#"{"component":"x","type":"nope","data":{}}"#).is_err());
         assert!(parse_rsync(b"not json").is_err());
+    }
+    #[test]
+    fn rejects_component_unfit_for_a_reply_header() {
+        let state = |component: &str| {
+            let message = serde_json::json!({"component": component, "type": "state", "data": {}})
+                .to_string();
+            parse_rsync(message.as_bytes())
+        };
+        for ok in ["fim_file", "syscollector-packages", "A1"] {
+            assert!(state(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["", "fim file", "a\nb", "a:b", "fim/file", "f\u{ef}m"] {
+            assert!(
+                matches!(state(bad), Err(ProtoError::Malformed("rsync component"))),
+                "{bad:?}"
+            );
+        }
     }
 }

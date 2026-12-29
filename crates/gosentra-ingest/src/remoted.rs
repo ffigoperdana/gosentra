@@ -1,0 +1,686 @@
+//! Secure message (remoted) server: agent connections and sessions.
+//!
+//! A connection becomes a session with its first valid message, and stays bound
+//! to the agent id of that message. An agent has one session at a time: a newer
+//! connection replaces the older one.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::{Bytes, BytesMut};
+use gosentra_proto::ProtoError;
+use gosentra_proto::control::{
+    ACK, AgentControl, DbsyncReply, Keepalive, dbsync_reply, parse_control,
+};
+use gosentra_proto::event::parse_event;
+use gosentra_proto::frame::{split_frame, write_frame};
+use gosentra_proto::keys::DerivedKey;
+use gosentra_proto::rsync::{RsyncMsg, parse_rsync};
+use gosentra_proto::secure::{Counters, MAX_PAYLOAD, decode, encode, split_agent_id};
+use thiserror::Error;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Semaphore, mpsc};
+use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
+
+use crate::keystore::KeyStore;
+
+const PING: &[u8] = b"#ping";
+const PONG: &[u8] = b"#pong";
+/// Queue identifier of synchronization messages.
+const RSYNC_QUEUE: char = '5';
+
+/// Connections served at once; further ones wait in the listen backlog.
+const MAX_CONNECTIONS: u32 = 256;
+/// Time a connection has to send its first valid message.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Messages that may wait to be written to one agent.
+const OUTBOUND_QUEUE: usize = 256;
+/// Buffer space offered to each socket read.
+const READ_CHUNK: usize = 8192;
+/// Messages dumped per agent id over the process lifetime.
+const MAX_DUMPS: u32 = 20;
+/// Pause after a failed `accept`, so running out of descriptors cannot spin.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+pub struct RemotedConfig {
+    pub addr: SocketAddr,
+    /// Answers every global integrity check with `no_data`, which makes the
+    /// agent send its full state.
+    pub probe_rsync_no_data: bool,
+    /// Capacity of the event channel, at least 1; 20 000 by default. Reading
+    /// from agents pauses while the channel is full.
+    pub event_buffer: usize,
+    /// Where to write the first messages of each agent as hex files.
+    pub dump_frames_dir: Option<PathBuf>,
+}
+
+/// What agents report, in order per agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestEvent {
+    /// Also sent when a new connection replaces a live one, in which case there
+    /// is no `Disconnected` for the old one.
+    Connected {
+        agent_id: String,
+        peer: SocketAddr,
+    },
+    Disconnected {
+        agent_id: String,
+    },
+    Keepalive {
+        agent_id: String,
+        info: Keepalive,
+    },
+    Event {
+        agent_id: String,
+        mq: char,
+        location: String,
+        message: Vec<u8>,
+    },
+    RsyncState {
+        agent_id: String,
+        component: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum SendError {
+    #[error("agent is not connected")]
+    NotConnected,
+    #[error("payload is too large")]
+    TooLarge,
+}
+
+/// A bound secure message server.
+pub struct Remoted {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    service: Arc<Service>,
+}
+
+impl Remoted {
+    /// Also creates `dump_frames_dir`. The receiver ends once [`Remoted::run`]
+    /// has returned and all events are taken.
+    pub async fn bind(
+        cfg: RemotedConfig,
+        keys: Arc<KeyStore>,
+    ) -> io::Result<(Remoted, mpsc::Receiver<IngestEvent>)> {
+        if let Some(dir) = &cfg.dump_frames_dir {
+            fs::create_dir_all(dir)?;
+        }
+        let listener = TcpListener::bind(cfg.addr).await?;
+        let (events, receiver) = mpsc::channel(cfg.event_buffer);
+        let remoted = Remoted {
+            local_addr: listener.local_addr()?,
+            listener,
+            service: Arc::new(Service {
+                keys,
+                registry: Arc::default(),
+                events,
+                probe_rsync_no_data: cfg.probe_rsync_no_data,
+                dump: cfg.dump_frames_dir.map(FrameDump::new),
+            }),
+        };
+        Ok((remoted, receiver))
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn handle(&self) -> RemotedHandle {
+        RemotedHandle {
+            registry: self.service.registry.clone(),
+        }
+    }
+
+    /// Serves agents until `shutdown` is cancelled, then ends every session.
+    pub async fn run(self, shutdown: CancellationToken) {
+        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
+        loop {
+            let next = async {
+                let permit = limit.clone().acquire_owned().await;
+                (permit, self.listener.accept().await)
+            };
+            let Some((permit, accepted)) = shutdown.run_until_cancelled(next).await else {
+                break;
+            };
+            match accepted {
+                Ok((stream, peer)) => {
+                    let service = self.service.clone();
+                    let shutdown = shutdown.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        if let Err(err) = service.serve(stream, peer, &shutdown).await {
+                            err.log(peer);
+                        }
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(error = ?err, "agent accept failed");
+                    shutdown.run_until_cancelled(sleep(ACCEPT_RETRY)).await;
+                }
+            }
+        }
+        // Each connection holds one permit until its task is done.
+        let _ = limit.acquire_many(MAX_CONNECTIONS).await;
+        self.service.registry.lock().clear();
+    }
+}
+
+/// Sends messages to connected agents.
+#[derive(Clone)]
+pub struct RemotedHandle {
+    registry: Arc<Registry>,
+}
+
+impl RemotedHandle {
+    /// Queues `payload` for the agent. An agent that has stopped reading, so
+    /// that its queue is full, is disconnected.
+    pub fn send(&self, agent_id: &str, payload: Vec<u8>) -> Result<(), SendError> {
+        if payload.len() > MAX_PAYLOAD {
+            return Err(SendError::TooLarge);
+        }
+        let sessions = self.registry.lock();
+        let session = sessions
+            .get(agent_id)
+            // A closing session no longer writes what is queued.
+            .filter(|session| !session.close.is_cancelled())
+            .ok_or(SendError::NotConnected)?;
+        session
+            .outbound
+            .try_send(Outbound::Message(payload))
+            .map_err(|err| {
+                if matches!(err, TrySendError::Full(_)) {
+                    tracing::warn!(?agent_id, "agent does not read its messages, closing");
+                    session.close.cancel();
+                }
+                SendError::NotConnected
+            })
+    }
+
+    /// The ids of all connected agents, sorted as text.
+    pub fn connected(&self) -> Vec<String> {
+        self.registry.lock().keys().cloned().collect()
+    }
+}
+
+/// The current session of each agent id.
+#[derive(Default)]
+struct Registry(Mutex<BTreeMap<String, Session>>);
+
+impl Registry {
+    /// Never hold the guard across an await.
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Session>> {
+        // Every change is a single map operation, so a poisoned lock is still consistent.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Clone)]
+struct Session {
+    outbound: mpsc::Sender<Outbound>,
+    /// Ends the session, whatever it is waiting for.
+    close: CancellationToken,
+    /// Set when a newer connection takes over this session's registry entry.
+    superseded: CancellationToken,
+}
+
+impl Session {
+    fn supersede(&self) {
+        // In this order: once closed, the session looks at `superseded`.
+        self.superseded.cancel();
+        self.close.cancel();
+    }
+
+    /// Queues `item` for the writer, waiting while the queue is full.
+    async fn queue(&self, item: Outbound) -> Result<(), SessionError> {
+        self.outbound
+            .send(item)
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    async fn reply(&self, payload: impl Into<Vec<u8>>) -> Result<(), SessionError> {
+        self.queue(Outbound::Message(payload.into())).await
+    }
+}
+
+/// Something for the writer task to send.
+enum Outbound {
+    Pong,
+    /// A payload that still has to be encoded.
+    Message(Vec<u8>),
+}
+
+/// Why a connection ended, other than the agent closing it.
+#[derive(Debug, Error)]
+enum SessionError {
+    #[error("connection failed")]
+    Io(#[from] io::Error),
+    #[error("no valid message in time")]
+    Timeout,
+    #[error("the event receiver or the writer is gone")]
+    Closed,
+    #[error("invalid frame")]
+    Frame(#[from] ProtoError),
+    #[error("message without agent id")]
+    MissingAgentId,
+    #[error("unknown agent {0:?}")]
+    UnknownAgent(String),
+    #[error("agent id changed to {0:?}")]
+    AgentIdChanged(String),
+    #[error("undecodable message for agent {agent_id:?}")]
+    Undecodable {
+        agent_id: String,
+        source: ProtoError,
+    },
+}
+
+impl SessionError {
+    fn log(&self, peer: SocketAddr) {
+        // The error may quote the peer's bytes, so only its escaped form is logged.
+        match self {
+            Self::Io(_) | Self::Timeout | Self::Closed => {
+                tracing::debug!(%peer, error = ?self, "agent connection ended");
+            }
+            _ => tracing::warn!(%peer, error = ?self, "closing agent connection"),
+        }
+    }
+}
+
+/// A decrypted and verified message.
+struct Message {
+    agent_id: String,
+    key: DerivedKey,
+    payload: Vec<u8>,
+}
+
+/// What every connection needs.
+struct Service {
+    keys: Arc<KeyStore>,
+    registry: Arc<Registry>,
+    events: mpsc::Sender<IngestEvent>,
+    probe_rsync_no_data: bool,
+    dump: Option<FrameDump>,
+}
+
+impl Service {
+    /// Handles one connection until it ends.
+    async fn serve(
+        &self,
+        stream: TcpStream,
+        peer: SocketAddr,
+        shutdown: &CancellationToken,
+    ) -> Result<(), SessionError> {
+        let (reader, mut writer) = stream.into_split();
+        let mut frames = FrameReader::new(reader);
+
+        let first = timeout(AUTH_TIMEOUT, self.first_message(&mut frames, &mut writer));
+        let first = match shutdown.run_until_cancelled(first).await {
+            Some(Ok(first)) => first?,
+            Some(Err(_)) => return Err(SessionError::Timeout),
+            None => None,
+        };
+        let Some(Message {
+            agent_id,
+            key,
+            payload,
+        }) = first
+        else {
+            return Ok(());
+        };
+
+        let (outbound, queue) = mpsc::channel(OUTBOUND_QUEUE);
+        let session = Session {
+            outbound,
+            close: shutdown.child_token(),
+            superseded: CancellationToken::new(),
+        };
+        if !self.register(&agent_id, &session, peer).await {
+            return Ok(());
+        }
+        let writer = tokio::spawn(run_writer(writer, queue, key, session.close.clone()));
+        // A guard, so that the writer also stops if handling a message panics.
+        let close_on_exit = session.close.clone().drop_guard();
+        let messages = self.handle_messages(&mut frames, &session, &agent_id, payload);
+        let result = session.close.run_until_cancelled(messages).await;
+
+        // Both halves are dropped first, so that the connection closes at once
+        // even if reporting the disconnect has to wait.
+        drop(close_on_exit);
+        let _ = writer.await;
+        drop(frames);
+        self.unregister(&agent_id, &session, shutdown).await;
+        tracing::info!(%peer, ?agent_id, "agent session ended");
+        result.unwrap_or(Ok(()))
+    }
+
+    /// Waits for the first valid message, answering pings meanwhile. Returns
+    /// `None` if the peer closes the connection.
+    async fn first_message(
+        &self,
+        frames: &mut FrameReader,
+        writer: &mut OwnedWriteHalf,
+    ) -> Result<Option<Message>, SessionError> {
+        while let Some(frame) = frames.next().await? {
+            if frame != PING {
+                return self.open(&frame, None).await.map(Some);
+            }
+            let mut pong = BytesMut::new();
+            write_frame(PONG, &mut pong);
+            writer.write_all(&pong).await?;
+        }
+        Ok(None)
+    }
+
+    /// Handles `first` and everything after it until the peer closes.
+    async fn handle_messages(
+        &self,
+        frames: &mut FrameReader,
+        session: &Session,
+        agent_id: &str,
+        first: Vec<u8>,
+    ) -> Result<(), SessionError> {
+        self.handle(session, agent_id, &first).await?;
+        while let Some(frame) = frames.next().await? {
+            if frame == PING {
+                session.queue(Outbound::Pong).await?;
+            } else {
+                let message = self.open(&frame, Some(agent_id)).await?;
+                self.handle(session, agent_id, &message.payload).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decrypts and verifies a message. If the connection is already bound to
+    /// an agent id, the message must carry that id.
+    async fn open(&self, frame: &[u8], bound_to: Option<&str>) -> Result<Message, SessionError> {
+        let (agent_id, body) = split_agent_id(frame)?;
+        let agent_id = agent_id.ok_or(SessionError::MissingAgentId)?.to_owned();
+        if bound_to.is_some_and(|bound| bound != agent_id) {
+            return Err(SessionError::AgentIdChanged(agent_id));
+        }
+        // Looked up for each message, so that replacing a key cuts the agent off.
+        let Some(key) = self.keys.get(&agent_id) else {
+            return Err(SessionError::UnknownAgent(agent_id));
+        };
+        let key = key.derived();
+        let payload = match decode(body, &key) {
+            Ok(decoded) => decoded.payload,
+            Err(source) => return Err(SessionError::Undecodable { agent_id, source }),
+        };
+        if let Some(dump) = &self.dump {
+            dump.store(&agent_id, frame).await;
+        }
+        Ok(Message {
+            agent_id,
+            key,
+            payload,
+        })
+    }
+
+    /// Makes `session` the agent's current one, closing the session it
+    /// replaces. Returns `false` if the server is stopping.
+    ///
+    /// Here and in [`Service::unregister`], room in the event channel is
+    /// reserved first. The registry change and the event are then one step
+    /// under the registry lock, so events arrive in the order of the changes.
+    async fn register(&self, agent_id: &str, session: &Session, peer: SocketAddr) -> bool {
+        // Closes right away; its registry entry is overwritten below.
+        if let Some(old) = self.registry.lock().get(agent_id) {
+            old.supersede();
+        }
+        let room = session.close.run_until_cancelled(self.events.reserve());
+        let Some(Ok(room)) = room.await else {
+            return false;
+        };
+        let mut sessions = self.registry.lock();
+        if let Some(old) = sessions.insert(agent_id.to_owned(), session.clone()) {
+            old.supersede();
+        }
+        room.send(IngestEvent::Connected {
+            agent_id: agent_id.to_owned(),
+            peer,
+        });
+        tracing::info!(%peer, ?agent_id, "agent connected");
+        true
+    }
+
+    /// Removes `session` and reports the disconnect, unless another session has
+    /// taken over.
+    async fn unregister(&self, agent_id: &str, session: &Session, shutdown: &CancellationToken) {
+        let room = tokio::select! {
+            biased;
+            () = session.superseded.cancelled() => return,
+            room = self.events.reserve() => room.ok(),
+            () = shutdown.cancelled() => None,
+        };
+        let mut sessions = self.registry.lock();
+        let is_current = sessions
+            .get(agent_id)
+            .is_some_and(|current| current.outbound.same_channel(&session.outbound));
+        if is_current {
+            sessions.remove(agent_id);
+            if let Some(room) = room {
+                room.send(IngestEvent::Disconnected {
+                    agent_id: agent_id.to_owned(),
+                });
+            }
+        }
+    }
+
+    async fn handle(
+        &self,
+        session: &Session,
+        agent_id: &str,
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
+        match parse_control(payload) {
+            Some(AgentControl::Startup { version }) => {
+                tracing::debug!(?agent_id, ?version, "agent started");
+                session.reply(ACK).await
+            }
+            Some(AgentControl::Keepalive(info)) => {
+                session.reply(ACK).await?;
+                self.emit(IngestEvent::Keepalive {
+                    agent_id: agent_id.to_owned(),
+                    info,
+                })
+                .await
+            }
+            Some(AgentControl::Shutdown) => {
+                tracing::debug!(?agent_id, "agent is shutting down");
+                Ok(())
+            }
+            Some(AgentControl::RequestResponse { counter, .. }) => {
+                tracing::debug!(?agent_id, ?counter, "request response ignored");
+                Ok(())
+            }
+            None => self.handle_event(session, agent_id, payload).await,
+        }
+    }
+
+    /// Handles a payload that is not a control message. One that does not parse
+    /// is skipped: the agent is authenticated, and closing the connection would
+    /// only make it reconnect and send the same again.
+    async fn handle_event(
+        &self,
+        session: &Session,
+        agent_id: &str,
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
+        let event = match parse_event(payload) {
+            Ok(event) => event,
+            Err(err) => {
+                tracing::warn!(?agent_id, error = ?err, "event skipped");
+                return Ok(());
+            }
+        };
+        if event.mq != RSYNC_QUEUE {
+            return self
+                .emit(IngestEvent::Event {
+                    agent_id: agent_id.to_owned(),
+                    mq: event.mq,
+                    location: event.location,
+                    message: event.message.to_vec(),
+                })
+                .await;
+        }
+        match parse_rsync(event.message) {
+            Ok(RsyncMsg::State { component, .. }) => {
+                self.emit(IngestEvent::RsyncState {
+                    agent_id: agent_id.to_owned(),
+                    component,
+                })
+                .await
+            }
+            Ok(RsyncMsg::IntegrityCheckGlobal {
+                component,
+                id,
+                begin,
+                end,
+                ..
+            }) if self.probe_rsync_no_data => {
+                let no_data = dbsync_reply(&component, DbsyncReply::NoData, &begin, &end, id);
+                session.reply(no_data).await
+            }
+            // Silence tells the agent that it is in sync.
+            Ok(_) => Ok(()),
+            Err(err) => {
+                tracing::warn!(?agent_id, error = ?err, "rsync message skipped");
+                Ok(())
+            }
+        }
+    }
+
+    /// Hands over an event, waiting while the channel is full.
+    async fn emit(&self, event: IngestEvent) -> Result<(), SessionError> {
+        self.events
+            .send(event)
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+}
+
+/// Splits what arrives on a socket into frames.
+struct FrameReader {
+    stream: OwnedReadHalf,
+    buf: BytesMut,
+}
+
+impl FrameReader {
+    fn new(stream: OwnedReadHalf) -> FrameReader {
+        FrameReader {
+            stream,
+            buf: BytesMut::new(),
+        }
+    }
+
+    /// The next frame, or `None` once the peer has closed.
+    async fn next(&mut self) -> Result<Option<Bytes>, SessionError> {
+        loop {
+            if let Some(frame) = split_frame(&mut self.buf)? {
+                return Ok(Some(frame));
+            }
+            self.buf.reserve(READ_CHUNK);
+            if self.stream.read_buf(&mut self.buf).await? == 0 {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Writes queued messages until `close` is cancelled, and cancels it if writing
+/// is no longer possible.
+async fn run_writer(
+    stream: OwnedWriteHalf,
+    queue: mpsc::Receiver<Outbound>,
+    key: DerivedKey,
+    close: CancellationToken,
+) {
+    let _close_on_exit = close.clone().drop_guard();
+    let written = close.run_until_cancelled(write_messages(stream, queue, &key));
+    if let Some(Err(err)) = written.await {
+        tracing::debug!(error = ?err, "writing to agent failed");
+    }
+}
+
+async fn write_messages(
+    mut stream: OwnedWriteHalf,
+    mut queue: mpsc::Receiver<Outbound>,
+    key: &DerivedKey,
+) -> io::Result<()> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let mut counters = Counters {
+        global: now.map_or(0, |now| now.as_secs() as u32),
+        local: 0,
+    };
+    let mut out = BytesMut::new();
+    while let Some(item) = queue.recv().await {
+        out.clear();
+        match item {
+            Outbound::Pong => write_frame(PONG, &mut out),
+            // Encoded here, so that the counters rise in the order of sending.
+            Outbound::Message(payload) => {
+                match encode(&payload, key, counters.next(), rand::random()) {
+                    Ok(msg) => write_frame(&msg, &mut out),
+                    Err(err) => {
+                        tracing::warn!(error = ?err, "message to agent dropped");
+                        continue;
+                    }
+                }
+            }
+        }
+        stream.write_all(&out).await?;
+    }
+    Ok(())
+}
+
+/// Writes the first messages of each agent to `<id>-<nnnn>.hex` files.
+struct FrameDump {
+    dir: PathBuf,
+    /// Messages dumped so far, by agent id.
+    counts: Mutex<HashMap<String, u32>>,
+}
+
+impl FrameDump {
+    fn new(dir: PathBuf) -> FrameDump {
+        FrameDump {
+            dir,
+            counts: Mutex::default(),
+        }
+    }
+
+    /// Returns when the file is written. A failure is only logged.
+    async fn store(&self, agent_id: &str, frame: &[u8]) {
+        let number = {
+            let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
+            let count = counts.entry(agent_id.to_owned()).or_default();
+            if *count == MAX_DUMPS {
+                return;
+            }
+            *count += 1;
+            *count
+        };
+        let path = self.dir.join(format!("{agent_id}-{number:04}.hex"));
+        let text = hex::encode(frame);
+        // `create_new` keeps the files of an earlier run.
+        let write = move || File::create_new(path)?.write_all(text.as_bytes());
+        let written = tokio::task::spawn_blocking(write)
+            .await
+            .unwrap_or_else(|err| Err(io::Error::other(err)));
+        if let Err(err) = written {
+            tracing::warn!(?agent_id, number, error = ?err, "dumping a message failed");
+        }
+    }
+}
