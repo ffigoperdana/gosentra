@@ -105,6 +105,27 @@ fn a_request_that_imitates_a_log_line_does_not_pass_for_one() {
     }
 }
 
+/// nginx serves a request line without a protocol as HTTP/0.9.
+#[test]
+fn a_request_without_protocol_shows_its_url() {
+    for (decoder, line) in [
+        (
+            Decoder::NginxAccess,
+            r#"203.0.113.7 - - [29/Dec/2026:18:30:54 +0000] "GET /x" 404 5 "-" "-""#,
+        ),
+        (
+            Decoder::BunkerwebAccess,
+            r#"_ 203.0.113.7 - b89363b0fe3cf7d8b3a571620fbd6f6c - [29/Dec/2026:18:30:54 +0000] "GET /x" 404 5 "-" "-""#,
+        ),
+    ] {
+        let event = decode(decoder, line);
+        assert_eq!(event.method.as_deref(), Some("GET"));
+        assert_eq!(event.url.as_deref(), Some("/x"));
+        assert_eq!(event.peer_ip, Some([203, 0, 113, 7].into()));
+        assert_eq!((event.status_code, event.bytes), (Some(404), Some(5)));
+    }
+}
+
 /// Fails if the file changes without a new line from nginx above.
 #[test]
 fn the_log_format_file_has_the_fields_of_the_line() {

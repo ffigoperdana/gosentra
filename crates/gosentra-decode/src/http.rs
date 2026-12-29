@@ -109,13 +109,16 @@ fn until_quote(text: &str) -> Option<(&str, &str)> {
 
 fn method_and_url(request: &str) -> Option<(&str, &str)> {
     let mut parts = request.split(' ');
-    let (method, url, protocol) = (parts.next()?, parts.next()?, parts.next()?);
+    let (method, url, protocol) = (parts.next()?, parts.next()?, parts.next());
     let well_formed = parts.next().is_none()
         && !method.is_empty()
         // What nginx itself accepts, or an odd method would hide the URL.
         && method.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'-' | b'_'))
-        && !url.is_empty()
-        && protocol.starts_with("HTTP/");
+        && match protocol {
+            Some(protocol) => !url.is_empty() && protocol.starts_with("HTTP/"),
+            // HTTP/0.9, which nginx still serves.
+            None => url.starts_with('/'),
+        };
     well_formed.then_some((method, url))
 }
 
@@ -237,7 +240,10 @@ mod tests {
             "",
             "-",
             "GET",
-            "GET /",
+            "GET ",
+            "GET x",
+            "get /x",
+            r"\x16\x03 /x",
             "get / HTTP/1.1",
             "GET / HTTP/1.1 x",
             "GET  / HTTP/1.1",
@@ -254,6 +260,14 @@ mod tests {
     }
 
     #[test]
+    fn reads_http_0_9_requests() {
+        let event = decode(&with_request(r#""GET /x" 404 5"#));
+        assert_eq!(event.method.as_deref(), Some("GET"));
+        assert_eq!(event.url.as_deref(), Some("/x"));
+        assert_eq!(event.status_code, Some(404));
+    }
+
+    #[test]
     fn reads_every_method_that_nginx_accepts() {
         for method in ["PROPFIND", "M-SEARCH", "A_B"] {
             let event = decode(&with_request(&format!(r#""{method} /x HTTP/1.1" 404 5"#)));
@@ -261,6 +275,7 @@ mod tests {
             assert_eq!(event.url.as_deref(), Some("/x"));
         }
     }
+
     #[test]
     fn undoes_nginx_escaping_once() {
         for (logged, url) in [
