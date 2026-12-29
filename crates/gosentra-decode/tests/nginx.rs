@@ -155,6 +155,109 @@ fn a_request_with_extra_spaces_shows_its_url() {
     }
 }
 
+#[test]
+fn error_lines_yield_what_they_hold() {
+    let text = |text: &str| Some(text.to_owned());
+    let expected = Event {
+        source: "nginx",
+        kind: "error",
+        peer_ip: Some([203, 0, 113, 7].into()),
+        method: text("GET"),
+        url: text("/x"),
+        host: text("app.example.internal"),
+        level: text("error"),
+        message: text(r#"open() "/srv/x" failed (2: No such file or directory)"#),
+        ..Event::default()
+    };
+    for (line, expected) in [
+        (
+            r#"2026/12/29 18:58:12 [error] 12#12: *1 open() "/srv/x" failed (2: No such file or directory), client: 203.0.113.7, server: app.example.internal, request: "GET /x HTTP/1.1", host: "app.example.internal""#,
+            expected.clone(),
+        ),
+        (
+            r#"2026/12/29 19:00:36 [error] 23#23: *12 open() "/srv/x" failed (2: No such file or directory), client: 2001:db8::7, server: app.example.internal, request: "GET /x HTTP/1.1", host: "app.example.internal""#,
+            Event {
+                peer_ip: "2001:db8::7".parse().ok(),
+                ..expected.clone()
+            },
+        ),
+        (
+            r#"2026/12/29 18:58:14 [error] 29#29: *18 connect() failed (111: Connection refused) while connecting to upstream, client: 203.0.113.7, server: app.example.internal, request: "GET /up/x HTTP/1.1", upstream: "http://127.0.0.1:9/up/x", host: "app.example.internal""#,
+            Event {
+                url: text("/up/x"),
+                message: text(
+                    "connect() failed (111: Connection refused) while connecting to upstream",
+                ),
+                ..expected.clone()
+            },
+        ),
+        (
+            r#"2026/12/29 18:58:14 [error] 30#30: *20 open() "/srv/old" failed (2: No such file or directory), client: 203.0.113.7, server: app.example.internal, request: "GET /old""#,
+            Event {
+                url: text("/old"),
+                host: None,
+                message: text(r#"open() "/srv/old" failed (2: No such file or directory)"#),
+                ..expected
+            },
+        ),
+    ] {
+        assert_eq!(decode(Decoder::NginxError, line), expected);
+    }
+}
+
+/// The client asked for `/a%2C%20client%3A%20192.0.2.1%2C%20server%3A%20x`, or
+/// sent the same text as its referer.
+#[test]
+fn an_error_line_with_two_clients_names_neither() {
+    for line in [
+        r#"2026/12/29 18:58:12 [error] 13#13: *2 open() "/srv/a, client: 192.0.2.1, server: x" failed (2: No such file or directory), client: 203.0.113.7, server: app.example.internal, request: "GET /a%2C%20client%3A%20192.0.2.1%2C%20server%3A%20x HTTP/1.1", host: "app.example.internal""#,
+        r#"2026/12/29 18:58:14 [error] 28#28: *17 open() "/srv/x" failed (2: No such file or directory), client: 203.0.113.7, server: app.example.internal, request: "GET /x HTTP/1.1", host: "app.example.internal", referrer: "x, client: 192.0.2.66, server: x""#,
+    ] {
+        assert_no_client(&decode(Decoder::NginxError, line));
+    }
+}
+
+/// nginx ends a line after 2,047 bytes, here because of a long path. The client
+/// of the first line is 203.0.113.77, that of the second one 203.0.113.7.
+#[test]
+fn an_error_line_that_nginx_cut_names_no_client() {
+    let short = format!(
+        r#"2026/12/29 19:03:35 [error] 11#11: *1 open() "/srv/{}... (36: File name too long), client: 203.0.113.7"#,
+        "a".repeat(1_947)
+    );
+    let forged = format!(
+        r#"2026/12/29 19:03:35 [error] 10#10: *2 "/srv/, client: 192.0.2.1, server: x, request: "/{}a... (2: No such file or directory), client: 203.0"#,
+        "a/".repeat(955)
+    );
+    for line in [short, forged] {
+        assert_eq!(line.len(), 2_047);
+        assert_no_client(&decode(Decoder::NginxError, &line));
+    }
+}
+
+/// The client added an encoded newline to its path. nginx writes it as it is,
+/// so an agent sends two lines, and nothing sets the first one apart from a
+/// line that nginx wrote on its own.
+#[test]
+fn a_newline_in_the_path_forges_the_client() {
+    let line =
+        r#"2026/12/29 19:00:36 [error] 24#24: *13 open() "/srv/x, client: 192.0.2.66, server: x"#;
+    let event = decode(Decoder::NginxError, line);
+    assert_eq!(event.peer_ip, Some([192, 0, 2, 66].into()));
+
+    let rest = r#"" failed (2: No such file or directory), client: 203.0.113.7, server: app.example.internal, request: "GET /x,%20client:%20192.0.2.66,%20server:%20x%0a HTTP/1.1", host: "app.example.internal""#;
+    assert!(!Decoder::NginxError.decode(rest).parsed);
+}
+
+fn assert_no_client(event: &Event) {
+    assert_eq!(event.peer_ip, None);
+    assert_eq!(
+        (&event.method, &event.url, &event.host),
+        (&None, &None, &None)
+    );
+    assert_eq!(event.level.as_deref(), Some("error"));
+}
+
 /// Fails if the file changes without a new line from nginx above.
 #[test]
 fn the_log_format_file_has_the_fields_of_the_line() {

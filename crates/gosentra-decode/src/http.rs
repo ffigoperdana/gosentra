@@ -116,7 +116,7 @@ fn until_quote(text: &str) -> Option<(&str, &str)> {
 
 /// Reads a request line as leniently as nginx serves it, so that extra spaces
 /// do not hide the URL. Older versions also serve URLs with spaces inside.
-fn method_and_url(request: &str) -> Option<(&str, &str)> {
+pub(crate) fn method_and_url(request: &str) -> Option<(&str, &str)> {
     let (method, rest) = request.trim_matches(' ').split_once(' ')?;
     // What nginx itself accepts, or an odd method would hide the URL.
     let is_method = |b| matches!(b, b'A'..=b'Z' | b'-' | b'_');

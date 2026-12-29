@@ -35,8 +35,19 @@ const LINES: [&str; 5] = [
     r#"{"time":"2026-12-29T10:00:00+07:00","remote_addr":"203.0.113.7","x_forwarded_for":"198.51.100.9, 192.0.2.1","host":"a","method":"GET","url":"/","status":"404","bytes":153}"#,
 ];
 
+/// The same for decoders that report no status.
+const LINES_WITHOUT_STATUS: [&str; 7] = [
+    r#"2026/12/29 10:00:00 [error] 12#12: *5 open() "/srv/x" failed (2: No such file or directory), client: 203.0.113.7, server: a, request: "GET /x HTTP/1.1", upstream: "http://a/", host: "a", referrer: "https://a/""#,
+    "[2026-12-29T10:00:00+07:00] production.ERROR: boom\n#0 a.php(1)",
+    "2026-12-29T10:00:00+07:00 web01 sshd[99]: Failed password for invalid user a b from 203.0.113.7 port 4242 ssh2",
+    "Dec 29 10:00:00 web01 sshd[99]: Accepted publickey for ops from 203.0.113.7 port 4242 ssh2: ED25519 SHA256:x",
+    "Dec  9 10:00:00 web01 sshd-session[99]: Connection closed by invalid user a 203.0.113.7 port 4242 [preauth]",
+    "Dec 29 10:00:00 web01 sshd[99]: Received disconnect from 203.0.113.7 port 4242:11: Bye Bye [preauth]",
+    "Dec 29 10:00:00 web01 sudo:   ops : TTY=pts/0 ; COMMAND=/bin/ls",
+];
+
 /// Text that a client may send to imitate parts of a log line.
-const IMITATIONS: [&str; 18] = [
+const IMITATIONS: [&str; 34] = [
     "\"",
     "\\",
     "\\\"",
@@ -55,6 +66,22 @@ const IMITATIONS: [&str; 18] = [
     "\" \"192.0.2.66\"",
     "\n203.0.113.66 - - ",
     "\",\"status\":200,\"remote_addr\":\"192.0.2.66\",\"x\":\"",
+    ", client: ",
+    ", client: 192.0.2.66, server: x",
+    ", request: \"GET /forged HTTP/1.1\"",
+    "\", host: \"forged",
+    "\", referrer: \"",
+    "\n2020/01/01 00:00:00 [info] 1#1: *1 x, client: 192.0.2.66, server: x",
+    "\n[2020-01-01T00:00:00+00:00] local.INFO: ",
+    "\n2020-01-01T00:00:00Z web01 sshd[1]: Invalid user x from 192.0.2.66 port 1",
+    " from ",
+    " from 192.0.2.66 port 1",
+    " 192.0.2.66 port 1",
+    " ssh2",
+    " ssh2: ",
+    " [preauth]",
+    "invalid user ",
+    ":11: ",
 ];
 
 fn client_text() -> impl Strategy<Value = String> {
@@ -158,7 +185,7 @@ proptest! {
 
     #[test]
     fn damaged_lines_never_panic_or_invent_values(
-        line in select(&LINES[..]),
+        line in select([&LINES[..], &LINES_WITHOUT_STATUS[..]].concat()),
         edits in vec(
             (0u8..3, any::<Index>(), prop_oneof![
                 select(&['"', '\\', '[', ']', ' ', '-', ',', ':', '{', '}', '0', '\0', 'é'][..]),
@@ -172,7 +199,7 @@ proptest! {
             let Decoded { event, parsed } = decoder.decode(&line);
             prop_assert!(parsed || is_unparsed(&event));
             if let Some(ip) = event.peer_ip {
-                prop_assert!(line.split([' ', '"']).any(|word| word.parse() == Ok(ip)));
+                prop_assert!(line.split([' ', '"', ',']).any(|word| word.parse() == Ok(ip)));
             }
             if let Some(status) = event.status_code {
                 prop_assert!(line.contains(&status.to_string()));
@@ -283,6 +310,96 @@ proptest! {
             prop_assert_eq!(event.cf_connecting_ip, is_one_address.then(|| header.clone()));
         }
     }
+
+    /// nginx escapes nothing in its error log. The path is the decoded one, but
+    /// it refuses requests with whitespace in the URL or the host.
+    #[test]
+    fn nginx_error_lines_cannot_be_forged(
+        path in client_text(),
+        padding in prop_oneof![Just(0), 1_700..2_100usize],
+        url in client_host(),
+        host in proptest::option::of(client_host()),
+        referer in proptest::option::of(client_text()),
+    ) {
+        let mut line = format!(
+            r#"2026/12/29 10:00:00 [error] 12#12: *5 open() "/srv/{path}{}" failed (2: No such file or directory), client: {PEER}, server: a, request: "GET /{url} HTTP/1.1""#,
+            "a".repeat(padding),
+        );
+        if let Some(host) = &host {
+            line += &format!(r#", host: "{host}""#);
+        }
+        if let Some(referer) = &referer {
+            line += &format!(r#", referrer: "{referer}""#);
+        }
+        // Where nginx ends a line, also in the middle of a character.
+        let line = String::from_utf8_lossy(&line.as_bytes()[..line.len().min(2_047)]);
+
+        for decoder in [Decoder::NginxError, Decoder::BunkerwebError] {
+            let Decoded { event, parsed } = decoder.decode(&line);
+            prop_assert!(parsed);
+            prop_assert_eq!(event.level.as_deref(), Some("error"));
+            prop_assert_eq!((event.time, event.status_code), (None, None));
+
+            let is_clear = line.len() < 2_000 && line.matches(", client: ").count() == 1;
+            prop_assert_eq!(event.peer_ip, PEER.parse().ok().filter(|_| is_clear));
+            let sent = (Some(format!("/{url}")), host.clone().filter(|host| !host.is_empty()));
+            let read = (event.url, event.host);
+            if is_clear && !referer.as_ref().is_some_and(|text| text.contains('"')) {
+                prop_assert_eq!(read, sent);
+            } else {
+                prop_assert!(read == (None, None) || read == sent, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn laravel_events_cannot_be_forged(text in client_text()) {
+        let line = format!("[2026-12-29T10:00:00+07:00] production.ERROR: {text}");
+        let Decoded { event, parsed } = Decoder::Laravel.decode(&line);
+        prop_assert!(parsed);
+        prop_assert_eq!(event.time, Some(TIME));
+        prop_assert_eq!(event.level.as_deref(), Some("error"));
+        prop_assert_eq!((event.peer_ip, event.status_code), (None, None));
+        let message = event.message.unwrap_or_default();
+        prop_assert!(text.starts_with(&message) && !message.contains('\n'));
+    }
+
+    #[test]
+    fn sshd_lines_cannot_be_forged(user in client_text(), text in client_text()) {
+        let is_clear = !user.contains(" ssh2:");
+        // sshd does not always know the address.
+        for peer in [PEER, "UNKNOWN"] {
+            // Whether the client can hide its address by its choice of texts.
+            for (message, is_clear) in [
+                (format!("Failed password for invalid user {user} from {peer} port 4242"), is_clear),
+                (format!("Failed password for invalid user {user} from {peer} port 4242 ssh2"), is_clear),
+                (format!("Accepted publickey for {user} from {peer} port 4242 ssh2: ED25519 SHA256:x"), is_clear),
+                (format!("Failed publickey for {user} from {peer} port 4242 ssh2: ED25519-CERT SHA256:x ID {text} (serial 0) CA ED25519 SHA256:y"), false),
+                (format!("Failed publickey for {user} from {peer} port 4242 ssh2: ED25519-CERT SHA256:x ID {text}"), false),
+                (format!("Failed password for invalid user {user} from {peer} port 4242 ssh2 [preauth]"), false),
+                (format!("Invalid user {user} from {peer}"), true),
+                (format!("Invalid user {user} from {peer} port 4242"), true),
+                (format!("error: maximum authentication attempts exceeded for {user} from {peer} port 4242 ssh2 [preauth]"), true),
+                (format!("Connection closed by invalid user {user} {peer} port 4242 [preauth]"), true),
+                (format!("Connection reset by authenticating user {user} {peer} port 4242 [preauth]"), true),
+                (format!("Disconnected from user {user} {peer} port 4242"), true),
+                (format!("Received disconnect from {peer} port 4242:11: {text}"), true),
+                (format!("Received disconnect from {peer} port 4242:11: {text} [preauth]"), true),
+            ] {
+                let line = format!("2026-12-29T10:00:00+07:00 web01 sshd[99]: {message}");
+                for decoder in [Decoder::Auth, Decoder::Syslog] {
+                    let Decoded { event, parsed } = decoder.decode(&line);
+                    prop_assert!(parsed);
+                    prop_assert_eq!((event.time, event.status_code), (Some(TIME), None));
+                    prop_assert_eq!(event.message.as_ref(), Some(&message));
+                    prop_assert!(
+                        event.peer_ip == peer.parse().ok() || (event.peer_ip.is_none() && !is_clear),
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Agents cut lines that are too long. A number or address that lost its end
@@ -309,6 +426,30 @@ fn cut_lines_never_yield_other_values() {
                 assert!(event.status_code.is_none_or(|code| code == 404), "{cut}");
                 assert!(event.bytes.is_none_or(|bytes| bytes == 153), "{cut}");
                 assert_eq!(event.forwarded_for, None, "{cut}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cut_lines_without_status_never_yield_other_values() {
+    for line in LINES_WITHOUT_STATUS {
+        assert!(
+            DECODERS
+                .iter()
+                .any(|decoder| *decoder != Decoder::Raw && decoder.decode(line).parsed)
+        );
+
+        for end in 0..line.len() {
+            let cut = &line[..end];
+            for decoder in DECODERS {
+                let event = decoder.decode(cut).event;
+                assert!(
+                    event.peer_ip.is_none() || event.peer_ip == PEER.parse().ok(),
+                    "{cut}"
+                );
+                assert!(event.time.is_none_or(|time| time == TIME), "{cut}");
+                assert_eq!(event.status_code, None, "{cut}");
             }
         }
     }

@@ -4,12 +4,17 @@ mod bunkerweb;
 mod event;
 mod http;
 mod json;
+mod laravel;
+mod nginx_error;
+mod source;
+mod syslog;
 
 use std::str::FromStr;
 
 use thiserror::Error;
 
 pub use event::{Decoded, Event};
+pub use source::SourceMap;
 
 /// How to read the lines of a log file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,16 +33,20 @@ pub enum Decoder {
 impl Decoder {
     /// Reads one line, without its line ending.
     pub fn decode(self, line: &str) -> Decoded {
-        let (source, kind) = self.labels();
+        let (mut source, kind) = self.labels();
         let fields = match self {
             Self::NginxAccess => access(line, http::decode),
             Self::BunkerwebAccess => access(line, bunkerweb::decode),
             Self::Json => json::decode(line),
+            Self::NginxError | Self::BunkerwebError => nginx_error::decode(line),
+            Self::Laravel => laravel::decode(line),
+            Self::Auth | Self::Syslog => syslog::decode(line),
             Self::Raw => Some(Event::default()),
-            Self::NginxError | Self::BunkerwebError | Self::Laravel | Self::Auth | Self::Syslog => {
-                None
-            }
         };
+        // The journal holds the logins too.
+        if self == Self::Syslog && fields.as_ref().is_some_and(syslog::is_auth) {
+            source = "auth";
+        }
         Decoded {
             parsed: fields.is_some(),
             event: Event {
