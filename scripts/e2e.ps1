@@ -1,12 +1,17 @@
-# Runs the end-to-end test of tests/e2e against a real Wazuh agent. Exits with
-# the runner's code, 0 if all four checks passed. Results are in tests/e2e/.out/.
+# Runs the end-to-end test of tests/e2e against a real Wazuh agent. Exits 0 only
+# if all four checks passed and the agent blocks the test address. Results are in
+# tests/e2e/.out/.
 #
 # docker writes its progress to stderr, so only $LASTEXITCODE tells whether a
 # command failed.
 
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'tests\e2e\.out'
-$compose = 'compose', '-f', (Join-Path $root 'tests\e2e\compose.yml')
+# -p, because COMPOSE_PROJECT_NAME would override the name in the file and point
+# `down -v` at another project.
+$compose = 'compose', '-p', 'gosentra-e2e', '-f', (Join-Path $root 'tests\e2e\compose.yml')
+# Blocks the address that check 4 in tests/e2e/runner/run.sh sends to the agent.
+$blockRule = '-s 203.0.113.7/32 -j DROP'
 
 function Assert-LastExitCode([string]$Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step failed with exit code $LASTEXITCODE" }
@@ -36,13 +41,31 @@ try {
         Start-Sleep -Seconds 3
     }
 
-    $runnerCode = docker inspect -f '{{.State.ExitCode}}' $runner
-    Assert-LastExitCode 'docker inspect'
+    # The loop also ends if `docker inspect` fails, and the exit code of a
+    # container that is still running reads as 0.
+    $state = docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' $runner
+    if ("$state" -match '^exited (\d+)$') { $runnerCode = [int]$Matches[1] }
+    else { throw "the runner has not finished, its state is '$state'" }
+
     docker @compose logs --no-log-prefix runner
     docker @compose logs --no-color | Out-File (Join-Path $out 'compose.log') -Encoding utf8
     docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log')
-    docker @compose exec -T agent iptables -S INPUT
-    $code = [int]$runnerCode
+
+    # firewall-drop logs the address before it calls iptables, so check 4 passes
+    # even if the block fails.
+    $attempts = if ($runnerCode -eq 0) { 5 } else { 1 }
+    do {
+        $rules = @(docker @compose exec -T agent iptables -S INPUT)
+        $blocked = ($rules -join "`n").Contains($blockRule)
+        $attempts--
+        if (-not $blocked -and $attempts -gt 0) { Start-Sleep -Seconds 2 }
+    } until ($blocked -or $attempts -eq 0)
+    $rules | Out-File (Join-Path $out 'iptables.txt') -Encoding ascii
+    $rules
+    if ($runnerCode -eq 0 -and -not $blocked) {
+        throw "all four checks passed, but the agent has no iptables rule '$blockRule'"
+    }
+    $code = $runnerCode
 }
 catch {
     Write-Host "e2e: $_"

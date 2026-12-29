@@ -19,7 +19,7 @@ gagal : ERROR: <alasan>. Unable to add agent
 | Fakta | Terverifikasi ke agent asli? |
 |---|---|
 | Transport TLS 1.2+ di 1515/tcp; agent tidak memverifikasi sertifikat secara default | ya, fase 0, dengan TLS 1.3; TLS 1.2 belum diuji |
-| Bentuk request dan urutan field | ya, fase 0. `V:` selalu dikirim; `G:` dan `IP:` hanya bila diminta; `K:` (40 hex) bila agent sudah punya key |
+| Bentuk request dan urutan field | ya, fase 0. Agent dengan konfigurasi bawaan dan tanpa key hanya mengirim `PASS`, `A:`, dan `V:`. `G:` dan `IP:` muncul saat `agent-auth` dijalankan dengan `-G` dan `-I`; `K:` (40 hex) muncul saat agent sudah punya key |
 | Bentuk balasan berhasil dan gagal | ya, fase 0. Newline di akhir balasan tidak diperlukan; alasan gagal muncul di log agent |
 | `id` berupa digit (format `%03d`) | ya, fase 0 |
 | `nama` 2–128 karakter `[A-Za-z0-9._-]` | belum; hanya nama biasa seperti `e2e-agent` yang diuji |
@@ -58,7 +58,7 @@ K      = md5hex(raw_key) || 15 karakter pertama md5hex( md5hex(nama) || md5hex(i
 | `#ping` dibalas `#pong` | belum; ping tidak dicatat di log maupun dump, jadi tidak diketahui apakah agent mengirimnya |
 | Turunan key `K` | ya, fase 0 |
 | Susunan `R`, `B`, `P`, dan AES-256-CBC dengan IV statis | ya, fase 0, dua arah |
-| Payload dari agent tidak diakhiri NUL atau newline tambahan | ya, fase 0 |
+| Akhir payload dari agent | ya, fase 0, pada semua pesan yang direkam. Tidak ada NUL. Baris keepalive, termasuk yang terakhir, diakhiri newline; event, pesan rsync, startup, dan shutdown tidak |
 | Agent memeriksa counter pesan dari manager | belum. Counter yang dimulai dari detik unix diterima, juga setelah manager restart |
 
 Pada semua pesan yang direkam, counter `global` dari agent adalah `0000000000`; `local` naik satu per pesan dan berlanjut saat agent menyambung ulang.
