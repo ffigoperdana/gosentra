@@ -9,6 +9,33 @@ services:
       - cargo-registry:/usr/local/cargo/registry
       - cargo-target:/work/target
 
+  victoria-logs:
+    image: victoriametrics/victoria-logs:v1.57.0
+    command:
+      - -storageDataPath=/vlogs
+      - -retentionPeriod=30d
+      - -memory.allowedBytes=256MiB
+    mem_limit: 512m
+    ports:
+      - 127.0.0.1:9428:9428
+    volumes:
+      - vlogs:/vlogs
+
+  crowdsec:
+    image: crowdsecurity/crowdsec:v1.8.3
+    environment:
+      DISABLE_AGENT: "true"
+      DISABLE_ONLINE_API: "true"
+    mem_limit: 256m
+    ports:
+      - 127.0.0.1:8080:8080
+    volumes:
+      - crowdsec-data:/var/lib/crowdsec/data
+      - crowdsec-config:/etc/crowdsec
+
 volumes:
   cargo-registry:
   cargo-target:
+  vlogs:
+  crowdsec-data:
+  crowdsec-config:
