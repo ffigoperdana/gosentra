@@ -1,17 +1,19 @@
-//! Persistent state in one SQLite file: agents with their sealed keys, and
-//! one-time enrollment tokens.
+//! Where GoSentra keeps data: one SQLite file for the state (agents with their
+//! sealed keys, one-time enrollment tokens), and VictoriaLogs for the events.
 
 mod agents;
 mod db;
 mod error;
 mod seal;
 mod tokens;
+mod vlogs;
 
 pub use agents::{AgentInfo, StoredAgent};
 pub use db::Store;
 pub use error::StoreError;
 pub use seal::KeySeal;
 pub use tokens::NewToken;
+pub use vlogs::{BatchLimits, BatchTotals, InsertError, Row, VlogsClient, VlogsError, run_batcher};
 
 #[cfg(test)]
 mod testutil {

@@ -1,6 +1,9 @@
 [Unit]
 Description=GoSentra manager
 After=network-online.target
+# Also the order of shutdown: gosentra stops first, while VictoriaLogs can still
+# take the events it holds.
+After=victoria-logs.service
 Wants=network-online.target
 
 # Before the first start, as root, create the user and the master key, in a file

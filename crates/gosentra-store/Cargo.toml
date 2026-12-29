@@ -5,17 +5,27 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes = "1.12.2"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+flate2 = "1.2.0"
 gosentra-proto = { path = "../gosentra-proto" }
 hex = "0.4.3"
+metrics = "0.25.1"
 rand = "0.10.5"
+reqwest = { version = "0.13.6", default-features = false, features = ["form"] }
+serde_json = "1.0.157"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite"] }
 thiserror = "2.0.27"
 time = "0.3.55"
-tokio = { version = "1.55.1", features = ["time"] }
+tokio = { version = "1.55.1", features = ["rt", "sync", "time"] }
+tokio-util = "0.7.20"
+tracing = "0.1.45"
 
 [dev-dependencies]
+axum = "0.8.9"
+metrics-util = "0.21.0"
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["macros"] }
-tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.55.1", features = ["macros", "net", "rt", "rt-multi-thread", "test-util"] }
+tracing-subscriber = "0.3.24"
