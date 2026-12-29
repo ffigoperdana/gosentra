@@ -27,6 +27,14 @@ function Assert-LastExitCode([string]$Step) {
     if ($LASTEXITCODE -ne 0) { throw "$Step failed with exit code $LASTEXITCODE" }
 }
 
+function Get-ContainerId([string]$Service) {
+    $id = docker @compose ps -a -q --no-trunc $Service
+    Assert-LastExitCode 'docker compose ps'
+    # Without an id, `docker stats` would list every container.
+    if (-not $id) { throw "no container for service '$Service'" }
+    return $id
+}
+
 # Status code and body of a GET; status 0 if there is no HTTP answer.
 function Get-Http([string]$Url) {
     try {
@@ -76,10 +84,7 @@ try {
     docker @compose up -d @services
     Assert-LastExitCode 'docker compose up'
     $ids = @{}
-    foreach ($service in $services) {
-        $ids[$service] = docker @compose ps -a -q --no-trunc $service
-        Assert-LastExitCode 'docker compose ps'
-    }
+    foreach ($service in $services) { $ids[$service] = Get-ContainerId $service }
 
     $deadline = (Get-Date).AddSeconds(120)
     while ($true) {
@@ -107,7 +112,9 @@ try {
         $ip = "203.0.113.$($i % 254 + 1)"
         $status = if ($i % 10 -eq 0) { 404 } else { 200 }
         $url = "/page/$i"
-        $time = $now.AddMilliseconds($i - $lineCount).ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+        # Invariant, because ':' in the format would follow the user's locale.
+        $time = $now.AddMilliseconds($i - $lineCount).ToString('yyyy-MM-ddTHH:mm:ss.fffZ',
+            [Globalization.CultureInfo]::InvariantCulture)
         $json = [ordered]@{
             _time       = $time
             _msg        = "$ip - - `"GET $url HTTP/1.1`" $status 153"

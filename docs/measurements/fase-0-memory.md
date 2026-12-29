@@ -4,13 +4,13 @@ Tanggal: 29 Desember 2026. Mesin: Docker Desktop di Windows (Docker Engine 29.10
 
 ## Hasil
 
-VictoriaLogs, CrowdSec LAPI, dan `gosentra` berada di bawah batasnya pada kondisi idle dan beban ringan. Satu hal perlu diingat: puncak cgroup CrowdSec menyentuh tepat 256 MiB, yaitu batasnya, karena page cache (lihat [Puncak cgroup](#puncak-cgroup-crowdsec)).
+VictoriaLogs, CrowdSec LAPI, dan `gosentra` berada di bawah batasnya pada kondisi idle dan beban ringan. Satu hal perlu diingat: puncak cgroup CrowdSec menyentuh tepat 256 MiB, yaitu batasnya, karena page cache yang bisa dibuang (lihat [Puncak cgroup](#puncak-cgroup-crowdsec)).
 
 | Komponen | Batas | Idle | Setelah 10.000 baris | Puncak cgroup | Lulus (`docker stats`) |
 |---|---|---|---|---|---|
 | VictoriaLogs | < 512 MiB | 5,8 MiB | 72,9 MiB | 100,4 MiB | ya |
 | CrowdSec LAPI | < 256 MiB | 82,5 MiB | 82,4 MiB | **256,0 MiB (= batas)** | ya, dengan catatan |
-| `gosentra` (selama e2e) | < 256 MiB | tidak diukur terpisah | puncak sampel 4,5 MiB | tidak bisa dibaca | ya |
+| `gosentra` (selama e2e) | < 256 MiB | tidak diukur terpisah | sampel terbesar 4,7 MiB (semua jalan e2e) | tidak bisa dibaca | ya |
 
 - "Idle" dan "Setelah 10.000 baris" adalah nilai `docker stats` dari jalan pertama (container dan volume baru).
 - "Puncak cgroup" adalah `/sys/fs/cgroup/memory.peak`, nilai terbesar sejak container dibuat, dari kedua jalan.
@@ -50,7 +50,24 @@ Terukur sesudah jalan 2 (container masih hidup):
 
 Terukur: CrowdSec berkali-kali menyentuh batas 256 MiB, tidak ada proses yang dimatikan, swap tidak terpakai, dan saat diukur hampir seluruh isinya page cache.
 
-Perkiraan (belum diuji): kernel membuang page cache saat batas tersentuh, sehingga batas 256 MiB cukup. Puncak itu sudah tercapai pada sampel idle pertama, jadi kemungkinan berasal dari proses start pertama (menyalin isi hub dan konfigurasi ke volume baru). Berapa kebutuhan CrowdSec tanpa batas, dan komposisinya tepat saat puncak, tidak diukur.
+### Pengukuran tambahan: batas diperkecil
+
+Dilakukan terpisah dari skrip, hari yang sama, untuk memisahkan kebutuhan proses dari page cache. `crowdsecurity/crowdsec:v1.8.3` dengan `DISABLE_AGENT=true` dan `DISABLE_ONLINE_API=true`; tiap baris memakai container baru dengan volume data dan konfigurasi baru yang kosong; `--memory` dan `--memory-swap` disamakan (tanpa swap). `anon` dibaca dari `memory.stat` tiap 0,2 detik selama 45 detik sejak `docker run`, lalu `memory.peak`, `memory.events`, dan `cscli lapi status`.
+
+| Batas | Sampel `anon` tertinggi | Puncak cgroup | `max` | `oom_kill` | `cscli lapi status` |
+|---|---|---|---|---|---|
+| tanpa batas | 20 MiB | 42 MiB | 0 | 0 | ok |
+| 256 MiB | 20 MiB | 40 MiB | 0 | 0 | ok |
+| 128 MiB | 22 MiB | 44 MiB | 0 | 0 | ok |
+| 64 MiB | 21 MiB | 41 MiB | 0 | 0 | ok |
+
+Yang didukung data ini: LAPI kosong bisa start dan menjawab dengan batas 64 MiB, dan prosesnya sendiri perlu sekitar 20 MiB. Jadi puncak 256 MiB pada jalan di atas adalah page cache yang bisa dibuang.
+
+Yang **tidak** ditunjukkan:
+
+- File image sudah ada di page cache host, sehingga pembacaan dingin pertama tidak dibebankan ke container ini. Itu sebabnya puncaknya lebih rendah daripada di jalan pertama.
+- Saat-saat paling awal sebelum pembacaan `anon` mulai bisa terlewat.
+- LAPI-nya kosong: tanpa bouncer, alert, atau decision.
 
 ## `gosentra`
 
@@ -71,4 +88,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\measure-idle-memory.
 docker compose -f deploy/docker-compose.dev.yml down
 ```
 
-Skrip menunggu kedua layanan siap, diam 120 detik, mengambil sampel, mengirim 10.000 baris, menghitungnya lewat query, lalu mengambil sampel lagi. Container dibiarkan hidup; `down` mempertahankan volume. Untuk mengulang dari start pertama, volume `gosentra-dev_vlogs`, `gosentra-dev_crowdsec-data`, dan `gosentra-dev_crowdsec-config` harus dihapus lebih dulu.
+Skrip menunggu kedua layanan siap, diam 120 detik, mengambil sampel, mengirim 10.000 baris, menghitungnya lewat query, lalu mengambil sampel lagi. Container dibiarkan hidup; `down` mempertahankan volume. Untuk mengulang dari start pertama, volume `gosentra-dev_vlogs`, `gosentra-dev_crowdsec-data`, dan `gosentra-dev_crowdsec-config` harus dihapus lebih dulu. Puncak cgroup tetap bisa lebih rendah bila file image sudah ada di page cache.

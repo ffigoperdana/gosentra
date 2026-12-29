@@ -4,13 +4,20 @@ Tanggal: 29 Desember 2026.
 
 ## Kesimpulan
 
-**Rekomendasi: lanjut ke fase 1.** Semua kriteria "Selesai kalau" fase 0 lulus. Agent Wazuh 4.14 asli (paket 4.14.12-1) bisa bekerja dengan server Rust buatan sendiri, dan ketiga komponen muat di anggaran memorinya.
+**Rekomendasi: lanjut ke fase 1.** Semua kriteria "Selesai kalau" fase 0 lulus. Agent Wazuh 4.14 asli (paket 4.14.12-1) bisa bekerja dengan server Rust buatan sendiri, dan ketiga komponen muat di anggaran memorinya **pada beban ringan**. Angka itu tidak mencakup kasus terburuk: antrean event `gosentra` bisa memakai sekitar 1,3 GB, jauh di atas anggarannya yang 256 MB (butir 2 di [Hal yang harus ditangani](#hal-yang-harus-ditangani-mulai-fase-1)).
 
-Satu catatan: kalau cache file di kernel ikut dihitung (seperti di CT Proxmox), CrowdSec LAPI sempat menyentuh batas 256 MiB-nya. Tidak ada proses yang dimatikan, tetapi ini hal pertama yang harus diawasi.
+Satu catatan: kalau cache file di kernel ikut dihitung (seperti di CT Proxmox), CrowdSec LAPI (layanan pusat CrowdSec yang menyimpan daftar IP untuk diblokir) sempat menyentuh batas 256 MiB-nya. Tidak ada proses yang dimatikan. Pengukuran tambahan menunjukkan LAPI yang masih kosong bisa jalan dengan batas 64 MiB, jadi puncak itu cache yang bisa dibuang. LAPI yang sudah berisi data belum diukur.
 
 Batas keyakinannya: semua diuji di Docker Desktop, dengan **satu** agent, beban ringan, sekitar satu menit per jalan. Laporan ini tidak mengatakan bahwa sistem sanggup melayani 50 agent. Itu diuji di fase 7.
 
 ## Kriteria fase 0
+
+Istilah yang dipakai di bawah:
+
+- **FIM** (*file integrity monitoring*): agent mengawasi file dan melaporkan yang berubah.
+- **Active response**: perintah dari server yang dijalankan agent di mesinnya, di sini `firewall-drop` yang memblokir satu IP.
+- **`no_data`**: balasan server "saya belum punya data itu", sehingga agent mengirim ulang semuanya.
+- **Amplop pesan**: bagian luar pesan yang menyebut jenis dan asalnya, membungkus isi baris log.
 
 | # | Kriteria | Hasil |
 |---|---|---|
@@ -90,19 +97,28 @@ gosentra-dev-victoria-logs-1 72.89MiB / 512MiB      (sesudah 10.000 baris)
 gosentra-dev-crowdsec-1 82.44MiB / 256MiB           (sesudah 10.000 baris)
 ```
 
+Sampel `gosentra` diambil oleh `e2e.ps1` ke `tests/e2e/.out/gosentra-mem.txt`. Dua baris dari jalan terakhir (waktu lokal, memori, CPU), termasuk yang terbesar di jalan itu:
+
+```
+2026-12-29T15:03:03 2.711MiB / 256MiB 0.05%
+2026-12-29T15:03:30 4.477MiB / 256MiB 0.57%
+```
+
+Sampel tertinggi di semua jalan e2e adalah 4,703 MiB, dari satu jalan yang gagal karena kesalahan skrip uji (bukan `gosentra`).
+
 | Komponen | Batas | Terbesar menurut `docker stats` | Puncak cgroup (termasuk page cache) |
 |---|---|---|---|
 | VictoriaLogs | 512 MiB | 75,0 MiB | 100,4 MiB |
 | CrowdSec LAPI | 256 MiB | 82,7 MiB | 256,0 MiB |
-| `gosentra` | 256 MiB | 4,5 MiB | tidak bisa dibaca |
+| `gosentra` | 256 MiB | 4,7 MiB (semua jalan e2e) | tidak bisa dibaca |
 
-Tentang CrowdSec: `docker stats` tidak memasukkan sebagian besar page cache, sedangkan batas memori CT LXC menghitungnya. CrowdSec menyentuh batas 256 MiB 102 kali tanpa ada proses yang dimatikan; saat diukur, memori milik prosesnya hanya 16,9 MiB dan sisanya cache. Perkiraan kami (belum diuji) cache itu dibuang kernel saat dibutuhkan, sehingga batasnya cukup. LAPI-nya juga masih kosong.
+Tentang CrowdSec: `docker stats` tidak memasukkan sebagian besar page cache, sedangkan batas memori CT LXC menghitungnya. CrowdSec menyentuh batas 256 MiB 102 kali tanpa ada proses yang dimatikan; saat diukur, memori milik prosesnya hanya 16,9 MiB dan sisanya cache. Pengukuran tambahan dengan batas 64 sampai 256 MiB, tanpa swap, menunjukkan LAPI kosong tetap jalan tanpa OOM dan prosesnya hanya perlu sekitar 20 MiB. Jadi puncak 256 MiB itu page cache yang bisa dibuang kernel. Ini tidak berlaku untuk LAPI yang sudah berisi bouncer, alert, atau decision: itu belum diukur.
 
 ## Yang mengubah rekomendasi
 
 Rekomendasi menjadi **tunda atau ubah rancangan** bila salah satu ini terjadi:
 
-- CrowdSec LAPI kena OOM kill, restart berulang, atau melambat di bawah batas 256 MiB, misalnya saat start pertama, upgrade hub, atau ketika alert dan decision menumpuk di fase 4. Cadangan di spec 5.9: tulis subset LAPI di `gosentra`, atau beri CrowdSec jatah lebih dari memori cadangan.
+- CrowdSec LAPI kena OOM kill, restart berulang, atau melambat di bawah batas 256 MiB, misalnya saat start pertama, upgrade hub, atau ketika alert dan decision menumpuk di fase 4. Cadangan di spec 5.9: tulis subset LAPI yang dibutuhkan langsung di `gosentra`; menurut spec itu di luar v1 kecuali terpaksa.
 - Di CT Proxmox sungguhan, total memori terpakai ketiga proses > 1,2 GB, ada OOM, atau swap terus-menerus (target fase 7).
 - VictoriaLogs melewati 512 MiB pada beban 500 event/detik atau dengan data 30 hari. Cadangan di spec 9: VictoriaLogs dipindah ke CT sendiri.
 - Fase 1 menemukan bahwa agent asli menolak balasan manager dalam keadaan yang belum diuji (misalnya counter sesudah restart).
@@ -123,7 +139,7 @@ Tidak ada penyimpangan yang memaksa perubahan kode. Rincian yang ditambahkan ata
 
 ## Hal yang harus ditangani (mulai fase 1)
 
-1. **Counter pesan keluar bisa terpakai dua kali.** Counter dimulai dari detik unix, jadi dua sesi dalam satu detik bisa memakai angka yang sama, sampai counter disimpan permanen.
+1. **Counter pesan keluar bisa terpakai dua kali.** Counter dimulai dari detik unix, jadi dua sesi dalam satu detik bisa memakai angka yang sama, sampai counter disimpan permanen. Akibatnya agent mungkin mengabaikan balasan dari server; apakah agent memang memeriksa counter ini belum terverifikasi.
 2. **Antrean event dibatasi jumlah, bukan ukuran.** Batasnya 20.000 event; kasus terburuk sekitar 1,3 GB, jauh di atas anggaran 256 MB. Perlu batas dalam byte.
 3. **Tidak ada batas waktu diam sesudah agent terautentikasi.** Server yang mati listrik tetap tampil "terhubung" sampai menyambung ulang atau ada penulisan yang gagal. Status `disconnected` adalah pekerjaan fase 1.
 4. **Satu agent terdaftar bisa mengisi antrean itu dengan murah.** Payload 64 KB yang mudah dikompresi, saat pemroses event macet, cukup untuk memenuhinya.
@@ -152,7 +168,7 @@ Di luar protokol:
 
 - Perilaku memori di CT Proxmox (LXC) dan pembatasan 2 vCPU.
 - Beban: banyak agent, 500 event/detik, data menumpuk selama masa retensi.
-- CrowdSec LAPI dengan data (bouncer, alert, decision), dan puncak memorinya pada start berikutnya.
+- Memori CrowdSec LAPI yang sudah berisi data (bouncer, alert, decision).
 - Unit systemd belum pernah dijalankan di systemd sungguhan, termasuk `MemoryMax` di CT unprivileged.
 - Workflow CI belum pernah jalan di GitHub (repo belum punya remote). Pemeriksaan yang sama (`scripts/check.sh`) lulus di container dev.
 - Agent selain 4.14.12 di Debian 12.
