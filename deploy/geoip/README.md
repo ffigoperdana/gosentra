@@ -13,7 +13,14 @@ Satu database kota (atau negara) dan satu database ASN. Pilih salah satu sumber:
 
 Database negara saja juga bisa; field kota jadi kosong. Jangan tertukar: file ASN yang dipasang sebagai database kota tidak dianggap error, hasilnya hanya kosong.
 
-Taruh di folder yang bisa dibaca user `gosentra`, misalnya `/etc/gosentra/geoip/`, dan arahkan opsi GeoIP pada `gosentra serve` ke file itu. File yang disebut tetapi hilang atau rusak membuat `gosentra` gagal start.
+Taruh di folder yang bisa dibaca user `gosentra`, misalnya `/etc/gosentra/geoip/`, dan sebut di `/etc/gosentra/gosentra.env` (contoh: `deploy/systemd/gosentra.env.example`), atau lewat opsi `--geoip-city-file` dan `--geoip-asn-file` pada `gosentra serve`:
+
+```
+GOSENTRA_GEOIP_CITY_FILE=/etc/gosentra/geoip/GeoLite2-City.mmdb
+GOSENTRA_GEOIP_ASN_FILE=/etc/gosentra/geoip/GeoLite2-ASN.mmdb
+```
+
+File yang disebut tetapi hilang atau rusak membuat `gosentra` gagal start.
 
 ## Memperbarui: wajib `mv`, jangan ditimpa
 
@@ -24,4 +31,4 @@ cp GeoLite2-City.mmdb /etc/gosentra/geoip/GeoLite2-City.mmdb.new
 mv /etc/gosentra/geoip/GeoLite2-City.mmdb.new /etc/gosentra/geoip/GeoLite2-City.mmdb
 ```
 
-File baru dimuat tanpa restart. Kalau file baru rusak atau hilang, database lama tetap dipakai.
+File baru dimuat tanpa restart, dalam 10 detik. Kalau file baru rusak atau hilang, database lama tetap dipakai.

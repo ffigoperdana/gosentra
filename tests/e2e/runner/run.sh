@@ -3,8 +3,9 @@
 set -euo pipefail
 
 api=http://gosentra:8440
+logs=http://victoria-logs:9428
 agent_name=e2e-agent
-log_file=/var/log/test/access.log
+log_file=/var/log/test/nginx-access.log
 srcip=203.0.113.7
 
 # wait_for <seconds> <description> <command...>
@@ -41,13 +42,14 @@ agent_is_connected() {
     agent | is_true '.connected == true and (.version // "" | startswith("v4.14."))'
 }
 
-log_events() {
-    curl -fs --max-time 5 "$api/spike/events?mq=1&contains=$token" \
-        | jq -c --arg location "$log_file" '[.[] | select(.location == $location)]'
+# The rows in VictoriaLogs that hold $token, as one array.
+stored_rows() {
+    curl -fs --max-time 5 "$logs/select/logsql/query" \
+        --data-urlencode "query=_time:1h \"$token\"" | jq -sc .
 }
 
-log_line_arrived() {
-    log_events | is_true 'length >= 1'
+log_line_was_stored() {
+    stored_rows | is_true 'length >= 1'
 }
 
 fim_rows_arrived() {
@@ -64,11 +66,21 @@ pass 1 "$description"
 agent
 
 token="gosentra-e2e-$RANDOM"
-echo "$srcip - - [29/Dec/2026:10:00:00 +0700] \"GET /$token HTTP/1.1\" 404 153 \"-\" \"e2e\"" >> "$log_file"
-description="log line with $token arrived"
-wait_for 60 "$description" log_line_arrived
+# The query looks for the time in the line, not for when it came in.
+time=$(LC_ALL=C date -u '+%d/%b/%Y:%H:%M:%S +0000')
+echo "$srcip - - [$time] \"GET /$token HTTP/1.1\" 404 153 \"-\" \"e2e\"" >> "$log_file"
+description="log line with $token stored in VictoriaLogs"
+wait_for 60 "$description" log_line_was_stored
+rows=$(stored_rows)
+echo "$rows"
+# VictoriaLogs returns every value as text.
+fields='{agent_name: "'$agent_name'", location: "'$log_file'", source: "nginx",
+    status_code: "404", src_ip: "'$srcip'", url: "/'$token'"}'
+if ! is_true "all(. + $fields == .)" <<< "$rows"; then
+    echo "FAIL the stored line does not have the expected fields: $fields"
+    exit 1
+fi
 pass 2 "$description"
-log_events
 
 description="no_data made the agent send its FIM rows"
 wait_for 300 "$description" fim_rows_arrived

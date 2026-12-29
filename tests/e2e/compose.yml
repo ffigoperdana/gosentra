@@ -7,11 +7,15 @@ services:
   gosentra:
     image: gosentra:dev
     mem_limit: 256m
+    # Not needed to start, but `down` then stops gosentra first, which still has
+    # lines to store.
+    depends_on: [victoria-logs]
     command:
       - serve
       - --data-dir=/data
       - --master-key-file=/run/master.key
       - --spike-api-addr=0.0.0.0:8440
+      - --victoria-logs-url=http://victoria-logs:9428
       - --probe-rsync-no-data
       - --dump-frames-dir=/out/frames
     volumes:
@@ -20,6 +24,19 @@ services:
       # A volume, because SQLite shares memory between processes through a file
       # next to the database, which a directory of a Windows host may not support.
       - data:/data
+
+  victoria-logs:
+    image: victoriametrics/victoria-logs:v1.57.0
+    mem_limit: 512m
+    # As in deploy/systemd/victoria-logs.service.
+    command:
+      - -storageDataPath=/vlogs
+      - -httpListenAddr=:9428
+      - -retentionPeriod=30d
+      - -retention.maxDiskUsagePercent=70
+      - -memory.allowedBytes=256MiB
+    volumes:
+      - vlogs:/vlogs
 
   agent:
     build: ./agent
@@ -40,5 +57,6 @@ services:
 
 volumes:
   data:
+  vlogs:
   testlogs:
   ossec-logs:

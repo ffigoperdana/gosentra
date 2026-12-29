@@ -24,9 +24,9 @@ mkdir -p /opt/fimtest /var/log/test
 for name in a b c; do
     echo "setting = $name" > "/opt/fimtest/$name.conf"
 done
-: > /var/log/test/access.log
+: > /var/log/test/nginx-access.log
 
-localfile='  <localfile>\n    <log_format>syslog</log_format>\n    <location>/var/log/test/access.log</location>\n  </localfile>\n\n'
+localfile='  <localfile>\n    <log_format>syslog</log_format>\n    <location>/var/log/test/nginx-access.log</location>\n  </localfile>\n\n'
 # The Dockerfile has already set the address of the manager.
 edit '\|<directories>/bin,|d'
 edit 's|<directories>.*</directories>|<directories>/opt/fimtest</directories>|'
