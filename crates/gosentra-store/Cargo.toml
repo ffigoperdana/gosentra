@@ -1,0 +1,21 @@
+[package]
+name = "gosentra-store"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+gosentra-proto = { path = "../gosentra-proto" }
+hex = "0.4.3"
+rand = "0.10.5"
+sha2 = "0.11.3"
+sqlx = { version = "0.9.1", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite"] }
+thiserror = "2.0.27"
+time = "0.3.55"
+tokio = { version = "1.55.1", features = ["time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+time = { version = "0.3.55", features = ["macros"] }
+tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread"] }
