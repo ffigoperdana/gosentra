@@ -551,7 +551,8 @@ gosentra/
   - `second_connection_replaces_first`: agent A startup, lalu agent B (key sama) startup → `A.recv()` = `None`; `handle.send("001", ..)` diterima B; `handle.connected() == ["001"]`.
   - `send_delivers_and_counters_increase`: dua `handle.send("001", b"#!-force_reconnect".to_vec())` → dua `recv_decoded()` dengan payload itu, dan `(global, local)` kedua lebih besar dari yang pertama.
   - `send_to_unknown_agent_errors`: `handle.send("042", ..)` → `Err(SendError::NotConnected)`.
-  - `replaced_session_does_not_emit_disconnected`: setelah B menggantikan A (skenario di atas), event yang diterima adalah `Connected`, `Connected`; tidak ada `Disconnected` dalam 500 ms, dan `connected() == ["001"]`. → event `Disconnected { agent_id: "001" }`; `connected()` kosong.
+  - `replaced_session_does_not_emit_disconnected`: setelah B menggantikan A (skenario di atas), event yang diterima adalah `Connected`, `Connected`; tidak ada `Disconnected` dalam 500 ms, dan `connected() == ["001"]`.
+  - `closed_connection_emits_disconnected`: tutup socket agent → event `Disconnected { agent_id: "001" }`; `connected()` kosong.
   - `rsync_probe_replies_no_data` (`probe_rsync_no_data: true`): kirim `5:syscheck:` + JSON `integrity_check_global` contoh Task 4 → `recv() == br#"#!-fim_file dbsync no_data {"begin":"/etc/a","end":"/etc/z","id":1700000000}"#`; lalu kirim `5:syscheck:` + JSON `state` → event `RsyncState { component: "fim_file", .. }`.
   - `rsync_is_silent_without_probe` (`false`): pesan global yang sama → tidak ada balasan dalam 500 ms.
   - `dumps_inbound_frames` (`dump_frames_dir: Some(dir)`): setelah startup, `dir/001-0001.hex` berisi hex huruf kecil dari pesan yang dikirim (tanpa prefix panjang).
