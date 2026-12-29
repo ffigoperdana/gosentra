@@ -112,7 +112,7 @@ Sampel tertinggi di semua jalan e2e adalah 4,703 MiB, dari satu jalan yang gagal
 | CrowdSec LAPI | 256 MiB | 82,7 MiB | 256,0 MiB |
 | `gosentra` | 256 MiB | 4,7 MiB (semua jalan e2e) | tidak bisa dibaca |
 
-Tentang CrowdSec: `docker stats` tidak memasukkan sebagian besar page cache, sedangkan batas memori CT LXC menghitungnya. CrowdSec menyentuh batas 256 MiB 102 kali tanpa ada proses yang dimatikan. Pada satu saat sesudahnya, `memory.stat` menunjukkan memori milik prosesnya 16,9 MiB dan cache file 230,7 MiB. Pengukuran tambahan dengan batas 64 sampai 256 MiB, tanpa swap, menunjukkan LAPI kosong tetap jalan tanpa OOM dan prosesnya hanya perlu sekitar 20 MiB. Dari angka-angka itu disimpulkan bahwa puncak 256 MiB kemungkinan besar page cache yang bisa dibuang kernel. Itu inferensi: pengukuran tambahan tidak mengulang puncaknya, karena file image sudah ada di page cache host, dan saat-saat pertama sesudah start bisa terlewat. **Start pertama yang dingin dengan batas lebih kecil belum diuji.** Inferensi ini juga tidak berlaku untuk LAPI yang sudah berisi bouncer, alert, atau decision: itu belum diukur.
+Tentang CrowdSec: `docker stats` tidak memasukkan sebagian besar page cache, sedangkan batas memori CT LXC menghitungnya. CrowdSec menyentuh batas 256 MiB 102 kali tanpa ada proses yang dimatikan. Pada satu saat sesudahnya, `memory.stat` menunjukkan memori milik prosesnya 16,9 MiB dan cache file 230,7 MiB. Pengukuran tambahan dengan batas 64 sampai 256 MiB, tanpa swap, menunjukkan LAPI kosong tetap jalan tanpa OOM dan prosesnya hanya perlu sekitar 20 MiB. Dari angka-angka itu disimpulkan bahwa puncak 256 MiB kemungkinan besar page cache yang bisa dibuang kernel. Itu inferensi: pengukuran tambahan tidak mengulang puncaknya, kemungkinan karena file image sudah ada di page cache host. Sampel memori prosesnya juga bisa melewatkan saat-saat pertama sesudah start. **Start pertama yang dingin dengan batas lebih kecil belum diuji.** Inferensi ini juga tidak berlaku untuk LAPI yang sudah berisi bouncer, alert, atau decision: itu belum diukur.
 
 ## Yang mengubah rekomendasi
 
@@ -190,6 +190,7 @@ Dicatat di sini supaya tidak hilang. Tidak satu pun menghalangi mulainya fase 1.
 - `IngestEvent::RsyncState` perlu membawa isi pesan untuk responder rsync (`remoted.rs`).
 - Event perlu membawa waktu terima (`remoted.rs`).
 - Antrean keluar per agent dibatasi jumlah, bukan byte (`remoted.rs`).
+- Riwayat event di API spike juga dibatasi jumlah, bukan byte: kasus terburuk sekitar 65 MB. Perhitungkan saat uji 256 MB di fase 1; hilang bersama API itu di fase 2 (`spike.rs`).
 - Validasi `ip`, `groups`, `version`, dan `key_hash` dari request enrollment sebelum dipakai (`enroll.rs`).
 - `generate_raw_key` sebaiknya mewajibkan `CryptoRng` (`keys.rs`).
 - `encode` menerima `local` > 9999 (`secure.rs`).
