@@ -21,7 +21,7 @@ use gosentra_store::{KeySeal, Store};
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(5);
@@ -95,6 +95,14 @@ impl AgentCounters {
     }
 }
 
+/// Connects with `source` as the address of this end. All of `127.0.0.0/8` is
+/// loopback on Linux.
+pub async fn connect_from(source: [u8; 4], addr: SocketAddr) -> TcpStream {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from((source, 0))).unwrap();
+    socket.connect(addr).await.unwrap()
+}
+
 /// A minimal agent, built only on `gosentra-proto`.
 pub struct FakeAgent {
     stream: TcpStream,
@@ -107,8 +115,13 @@ pub struct FakeAgent {
 impl FakeAgent {
     /// Connects with the counters where the last connection left them.
     pub async fn connect(addr: SocketAddr, key: AgentKey, counters: AgentCounters) -> FakeAgent {
+        FakeAgent::on(TcpStream::connect(addr).await.unwrap(), key, counters)
+    }
+
+    /// An agent on a connection that is already open.
+    pub fn on(stream: TcpStream, key: AgentKey, counters: AgentCounters) -> FakeAgent {
         FakeAgent {
-            stream: TcpStream::connect(addr).await.unwrap(),
+            stream,
             buf: BytesMut::new(),
             key: key.derived(),
             id: key.id,

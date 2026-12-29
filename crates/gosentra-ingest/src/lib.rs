@@ -6,6 +6,7 @@ mod counter;
 pub mod directory;
 mod dump;
 mod fsutil;
+mod limits;
 mod queue;
 pub mod remoted;
 mod session;

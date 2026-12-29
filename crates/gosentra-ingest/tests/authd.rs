@@ -6,8 +6,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{TestDirectory, seal};
+use common::{TestDirectory, connect_from, seal};
 use gosentra_ingest::{Authd, AuthdConfig};
+use metrics::{Key, Label};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+use metrics_util::{CompositeKey, MetricKind};
 use regex::Regex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
@@ -236,7 +239,7 @@ async fn rejects_invalid_name() {
 
 /// The tasks of this test run on its own thread, so its subscriber sees them.
 #[tokio::test]
-async fn refusal_is_logged_without_the_token() {
+async fn refusal_is_logged_with_the_name_but_not_the_token() {
     // `tracing` remembers whether anyone listens to a log line. As long as there
     // is only one subscriber, it asks the thread that gets there first, which
     // may run another test. With two it asks both.
@@ -245,6 +248,7 @@ async fn refusal_is_logged_without_the_token() {
     let log = dir.path().join("log");
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
         .with_writer(Arc::new(File::create(&log).unwrap()))
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
@@ -271,6 +275,110 @@ async fn refusal_is_logged_without_the_token() {
     for token in [&used, &named, &plain, "guessed-token"] {
         assert!(!log.contains(token));
     }
+    let refused: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("enrollment refused"))
+        .collect();
+    let named = |field: &str| refused.iter().filter(|line| line.contains(field)).count();
+    // The two requests that do not parse have no name to show.
+    assert_eq!(named(" name="), 4, "{log}");
+    assert_eq!(named(" name=\"web03\""), 3, "{log}");
+    assert_eq!(named(" name=\"web01\""), 1, "{log}");
+}
+
+#[tokio::test]
+async fn refusals_are_logged_10_times_a_minute() {
+    // As above.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(Arc::new(File::create(&log).unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let server = start().await;
+    for _ in 0..12 {
+        let response = ask(server.addr, &request("guessed", "web01")).await;
+        assert_eq!(response, BAD_PASSWORD);
+    }
+
+    let log = fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches("enrollment refused").count(), 10, "{log}");
+}
+
+/// The value of the refused connections counter. Reading resets it.
+fn refused_connections(recorder: &DebuggingRecorder) -> u64 {
+    let labels = vec![Label::new("listener", "authd")];
+    let name = "gosentra_connections_refused_total";
+    let key = CompositeKey::new(MetricKind::Counter, Key::from_parts(name, labels));
+    let metrics = recorder.snapshotter().snapshot().into_vec();
+    let value = metrics.into_iter().find(|(found, ..)| *found == key);
+    match value {
+        Some((.., DebugValue::Counter(count))) => count,
+        _ => 0,
+    }
+}
+
+/// Requires that the server closes a new connection from `source` at once.
+async fn assert_no_slot(addr: SocketAddr, source: [u8; 4]) {
+    let mut refused = connect_from(source, addr).await;
+    let mut answer = Vec::new();
+    let closed = timeout(Duration::from_secs(5), refused.read_to_end(&mut answer)).await;
+    assert!(closed.is_ok(), "server did not close the connection");
+}
+
+async fn let_time_pass(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn silent_connection_times_out() {
+    let server = start().await;
+    // The handshake shows that the server has accepted the connection.
+    let mut silent = connect(server.addr, DEFAULT_VERSIONS).await;
+    let mut rest = Vec::new();
+
+    let_time_pass(Duration::from_secs(8)).await;
+    let early = timeout(Duration::from_millis(200), silent.read_to_end(&mut rest)).await;
+    assert!(early.is_err(), "closed too early");
+
+    let_time_pass(Duration::from_secs(3)).await;
+    let closed = timeout(Duration::from_secs(1), silent.read_to_end(&mut rest)).await;
+    assert!(closed.is_ok(), "the connection is still open");
+    assert!(rest.is_empty());
+}
+
+#[tokio::test]
+async fn idle_peers_cannot_block_enrollment() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let server = start().await;
+    let mut idle = Vec::new();
+    for _ in 0..8 {
+        idle.push(connect_from([127, 0, 0, 2], server.addr).await);
+    }
+
+    assert_no_slot(server.addr, [127, 0, 0, 2]).await;
+    assert_eq!(refused_connections(&recorder), 1);
+    let token = server.directory.token(None).await;
+    let response = ask(server.addr, &request(&token, "web01")).await;
+    assert!(response.starts_with("OSSEC K:'"));
+}
+
+#[tokio::test]
+async fn serves_at_most_64_connections() {
+    let server = start().await;
+    let mut idle = Vec::new();
+    for host in 1..=8 {
+        for _ in 0..8 {
+            idle.push(connect_from([127, 0, 1, host], server.addr).await);
+        }
+    }
+
+    assert_no_slot(server.addr, [127, 0, 2, 1]).await;
 }
 
 #[tokio::test]

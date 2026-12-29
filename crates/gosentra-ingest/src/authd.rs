@@ -7,27 +7,32 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gosentra_proto::enroll::{EnrollError, enroll_err, enroll_ok, parse_enroll_request};
+use gosentra_proto::enroll::{
+    EnrollError, EnrollRequest, enroll_err, enroll_ok, parse_enroll_request,
+};
 use gosentra_proto::keys::AgentKey;
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
+use tracing::field;
 
 use crate::directory::AgentDirectory;
 use crate::fsutil::write_atomic;
+use crate::limits::{LogLimits, Slots, refuse_connection};
 
 /// Longest accepted request line, including the newline.
 const MAX_REQUEST: usize = 4096;
 /// Time allowed for one connection, TLS handshake included.
-const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Connections served at once; further ones wait in the listen backlog.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections served at once; further ones are closed.
 const MAX_CONNECTIONS: usize = 64;
+/// How many of them may come from one address.
+const MAX_PER_ADDRESS: usize = 8;
 /// Pause after a failed `accept`, so running out of descriptors cannot spin.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 
@@ -48,6 +53,7 @@ pub struct Authd {
 struct Service {
     acceptor: TlsAcceptor,
     agents: Arc<AgentDirectory>,
+    logs: LogLimits,
 }
 
 impl Authd {
@@ -57,7 +63,11 @@ impl Authd {
         Ok(Authd {
             local_addr: listener.local_addr()?,
             listener,
-            service: Arc::new(Service { acceptor, agents }),
+            service: Arc::new(Service {
+                acceptor,
+                agents,
+                logs: LogLimits::default(),
+            }),
         })
     }
 
@@ -67,21 +77,18 @@ impl Authd {
 
     /// Serves enrollments until `shutdown` is cancelled.
     pub async fn run(self, shutdown: CancellationToken) {
-        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        loop {
-            let next = async {
-                let permit = limit.clone().acquire_owned().await;
-                (permit, self.listener.accept().await)
-            };
-            let Some((permit, accepted)) = shutdown.run_until_cancelled(next).await else {
-                break;
-            };
+        let slots = Slots::new(MAX_CONNECTIONS, MAX_PER_ADDRESS);
+        while let Some(accepted) = shutdown.run_until_cancelled(self.listener.accept()).await {
             match accepted {
                 Ok((stream, peer)) => {
+                    let Some(slot) = slots.try_take(peer.ip()) else {
+                        refuse_connection("authd", peer, &self.service.logs.bad_connection);
+                        continue;
+                    };
                     let service = self.service.clone();
                     let shutdown = shutdown.clone();
                     tokio::spawn(async move {
-                        let _permit = permit;
+                        let _slot = slot;
                         let exchange = timeout(EXCHANGE_TIMEOUT, service.serve(stream, peer));
                         match shutdown.run_until_cancelled(exchange).await {
                             Some(Ok(Err(err))) => {
@@ -110,14 +117,26 @@ impl Service {
         let mut buf = [0; MAX_REQUEST];
         let line = read_line(&mut tls, &mut buf).await?;
 
-        let response = match self.enroll(line).await {
+        let request = read_request(line);
+        let name = match &request {
+            Ok(request) => Some(request.name.clone()),
+            Err(_) => None,
+        };
+        let enrolled = match request {
+            Ok(request) => self.enroll(request).await,
+            Err(err) => Err(err),
+        };
+        let response = match enrolled {
             Ok(key) => {
                 tracing::info!(%peer, id = %key.id, name = ?key.name, "agent enrolled");
                 enroll_ok(&key)
             }
             Err(err) => {
                 // `err` may quote the peer's bytes, so only its escaped form is logged.
-                tracing::warn!(%peer, error = ?err, "enrollment refused");
+                if let Some(suppressed) = self.logs.refused_enrollment.allow() {
+                    let name = name.as_deref().map(field::debug);
+                    tracing::warn!(%peer, name, error = ?err, suppressed, "enrollment refused");
+                }
                 enroll_err(&err)
             }
         };
@@ -125,12 +144,7 @@ impl Service {
         tls.shutdown().await
     }
 
-    /// `line` is `None` when the peer sent no complete line.
-    async fn enroll(&self, line: Option<&[u8]>) -> Result<AgentKey, EnrollError> {
-        let line = line
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .ok_or(EnrollError::InvalidRequest)?;
-        let request = parse_enroll_request(line)?;
+    async fn enroll(&self, request: EnrollRequest) -> Result<AgentKey, EnrollError> {
         let agents = self.agents.clone();
         let enrollment = async move {
             // Agents send the enrollment token as their password.
@@ -143,6 +157,14 @@ impl Service {
             .await
             .map_err(|err| EnrollError::Internal(err.to_string()))?
     }
+}
+
+/// `line` is `None` when the peer sent no complete line.
+fn read_request(line: Option<&[u8]>) -> Result<EnrollRequest, EnrollError> {
+    let line = line
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .ok_or(EnrollError::InvalidRequest)?;
+    parse_enroll_request(line)
 }
 
 /// Reads up to and including the first newline. Returns `None` if the peer

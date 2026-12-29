@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
-use common::{AgentCounters, FakeAgent, TestDirectory};
+use common::{AgentCounters, FakeAgent, TestDirectory, connect_from};
 use gosentra_ingest::{
     IngestEvent, LogEvent, QueueLimits, Remoted, RemotedConfig, RemotedHandle, SendError,
     SessionInfo,
@@ -104,6 +104,29 @@ impl Server {
     /// Connects as `web01` without sending anything.
     async fn connect(&self) -> FakeAgent {
         FakeAgent::connect(self.addr, self.key.clone(), self.counters.clone()).await
+    }
+
+    /// Connects as `web01` from another address, without sending anything.
+    async fn connect_from(&self, source: [u8; 4]) -> FakeAgent {
+        let stream = connect_from(source, self.addr).await;
+        FakeAgent::on(stream, self.key.clone(), self.counters.clone())
+    }
+
+    /// Opens `count` connections from `source` that the server keeps.
+    async fn connect_idle(&self, source: [u8; 4], count: usize) -> Vec<FakeAgent> {
+        let mut idle = Vec::new();
+        for _ in 0..count {
+            let mut agent = self.connect_from(source).await;
+            assert_next_reply_is_pong(&mut agent).await;
+            idle.push(agent);
+        }
+        idle
+    }
+
+    /// Requires that a connection from `source` is closed at once.
+    async fn assert_no_slot(&self, source: [u8; 4]) {
+        let mut agent = self.connect_from(source).await;
+        assert_eq!(agent.recv_raw().await, None);
     }
 
     /// Connects as `web01` and waits for the startup ack.
@@ -267,9 +290,9 @@ async fn send_lines(agent: &mut FakeAgent, numbers: Range<usize>) {
     agent.write_bytes(&out).await;
 }
 
-/// The value of the counter `name` with this `reason`. Reading resets it.
-fn counted(recorder: &DebuggingRecorder, name: &'static str, reason: &'static str) -> u64 {
-    let labels = vec![Label::new("reason", reason)];
+/// The value of the counter `name` with this label. Reading resets all of them.
+fn counted(recorder: &DebuggingRecorder, name: &'static str, label: Label) -> u64 {
+    let labels = vec![label];
     let key = CompositeKey::new(MetricKind::Counter, Key::from_parts(name, labels));
     let metrics = recorder.snapshotter().snapshot().into_vec();
     let value = metrics.into_iter().find(|(found, ..)| *found == key);
@@ -280,11 +303,22 @@ fn counted(recorder: &DebuggingRecorder, name: &'static str, reason: &'static st
 }
 
 fn dropped_events(recorder: &DebuggingRecorder, reason: &'static str) -> u64 {
+    let reason = Label::new("reason", reason);
     counted(recorder, "gosentra_events_dropped_total", reason)
 }
 
+fn refused_messages(recorder: &DebuggingRecorder, reason: &'static str) -> u64 {
+    let reason = Label::new("reason", reason);
+    counted(recorder, "gosentra_messages_refused_total", reason)
+}
+
+fn refused_connections(recorder: &DebuggingRecorder) -> u64 {
+    let listener = Label::new("listener", "remoted");
+    counted(recorder, "gosentra_connections_refused_total", listener)
+}
+
 fn replayed_messages(recorder: &DebuggingRecorder) -> u64 {
-    counted(recorder, "gosentra_messages_refused_total", "replayed")
+    refused_messages(recorder, "replayed")
 }
 
 /// Replies come in order, so a pong as the next message also proves that
@@ -1418,16 +1452,16 @@ async fn failing_dump_does_not_end_the_session() {
 }
 
 #[tokio::test]
-async fn unauthenticated_connection_is_closed_after_30_seconds() {
+async fn unauthenticated_connection_is_closed_after_10_seconds() {
     let server = start().await;
     let mut online = server.start_agent().await;
     let mut silent = server.connect().await;
     // Also shows that the server has accepted the connection.
     assert_next_reply_is_pong(&mut silent).await;
 
-    let_time_pass(Duration::from_secs(25)).await;
+    let_time_pass(Duration::from_secs(8)).await;
     assert_next_reply_is_pong(&mut silent).await;
-    let_time_pass(Duration::from_secs(6)).await;
+    let_time_pass(Duration::from_secs(3)).await;
     assert_eq!(silent.recv_raw().await, None);
     assert_next_reply_is_pong(&mut online).await;
 }
@@ -1438,23 +1472,156 @@ async fn let_time_pass(duration: Duration) {
     tokio::time::resume();
 }
 
-#[tokio::test]
-async fn serves_at_most_256_connections() {
-    let server = start().await;
-    let mut agents = Vec::new();
-    for _ in 0..256 {
-        let mut agent = server.connect().await;
-        assert_next_reply_is_pong(&mut agent).await;
-        agents.push(agent);
-    }
-
-    let mut waiting = server.connect().await;
-    waiting.send_raw_frame(b"#ping").await;
-    assert_silent(&mut waiting).await;
-    agents.pop();
-    assert_eq!(waiting.recv_raw().await.as_deref(), Some(&b"#pong"[..]));
+/// Requires that the server keeps a new connection from `source`, once a slot
+/// that was given up has had time to come back.
+async fn wait_for_slot(server: &Server, source: [u8; 4]) {
+    let served = async {
+        loop {
+            let mut agent = server.connect_from(source).await;
+            // Fails if the server has closed the connection already.
+            let _ = agent.try_write_bytes(b"\x05\0\0\0#ping").await;
+            if agent.recv_raw().await.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, served)
+        .await
+        .expect("the slot is not free");
 }
 
+#[tokio::test]
+async fn idle_peers_cannot_block_an_agent() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let server = start().await;
+    let mut idle = server.connect_idle([127, 0, 0, 2], 16).await;
+
+    server.assert_no_slot([127, 0, 0, 2]).await;
+    assert_eq!(refused_connections(&recorder), 1);
+    server.start_agent().await;
+
+    idle.pop();
+    wait_for_slot(&server, [127, 0, 0, 2]).await;
+}
+
+#[tokio::test]
+async fn serves_at_most_256_unauthenticated_connections() {
+    let server = start().await;
+    let mut idle = Vec::new();
+    for host in 1..=16 {
+        idle.extend(server.connect_idle([127, 0, 1, host], 16).await);
+    }
+
+    server.assert_no_slot([127, 0, 2, 1]).await;
+    idle.pop();
+    wait_for_slot(&server, [127, 0, 2, 1]).await;
+}
+
+/// Also while the connection waits for its ack.
+#[tokio::test]
+async fn first_valid_message_gives_up_the_slot() {
+    let server = start_with(small_queue).await;
+    let _busy = server.start_busy_neighbor().await;
+    let mut waiting = server.connect_from([127, 0, 0, 2]).await;
+    waiting.send(STARTUP).await;
+    assert_silent(&mut waiting).await;
+
+    server.connect_idle([127, 0, 0, 2], 16).await;
+}
+
+#[tokio::test]
+async fn refused_messages_are_counted_by_reason() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let server = start().await;
+    let stranger = AgentKey {
+        id: "999".to_owned(),
+        ..server.key.clone()
+    };
+    let wrong_key = AgentKey {
+        raw_key: "0".repeat(64),
+        ..server.key.clone()
+    };
+    for (key, reason) in [(stranger, "unknown_agent"), (wrong_key, "undecodable")] {
+        let mut agent = FakeAgent::connect(server.addr, key, AgentCounters::new()).await;
+        agent.send(STARTUP).await;
+        assert_eq!(agent.recv().await, None);
+        assert_eq!(refused_messages(&recorder, reason), 1, "{reason}");
+    }
+
+    // Without an agent id, and with an impossible length.
+    let unaddressed = encode(STARTUP, &server.key.derived(), (1, 1), 1).unwrap();
+    server.assert_message_refused(&unaddressed).await;
+    assert_eq!(refused_messages(&recorder, "bad_frame"), 1);
+    let mut agent = server.connect().await;
+    agent.write_bytes(&0u32.to_le_bytes()).await;
+    assert_eq!(agent.recv().await, None);
+    assert_eq!(refused_messages(&recorder, "bad_frame"), 1);
+}
+
+/// Returns the log of this thread, and what keeps it going.
+fn capture_log() -> (impl Fn() -> String, impl Sized) {
+    // `tracing` remembers whether anyone listens to a log line. As long as there
+    // is only one subscriber, it asks the thread that gets there first, which
+    // may run another test. With two it asks both.
+    let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(File::create(&path).unwrap()))
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let log = move || fs::read_to_string(&path).unwrap();
+    (log, (second, guard, dir))
+}
+
+#[tokio::test]
+async fn warnings_of_each_kind_are_limited_to_10_a_minute() {
+    let (log, _guard) = capture_log();
+    let recorder = DebuggingRecorder::new();
+    let _recording = metrics::set_default_local_recorder(&recorder);
+    let mut server = start().await;
+
+    let _idle = server.connect_idle([127, 0, 0, 2], 16).await;
+    for _ in 0..12 {
+        server.assert_no_slot([127, 0, 0, 2]).await;
+    }
+    assert_eq!(refused_connections(&recorder), 12);
+
+    for _ in 0..12 {
+        server.assert_message_refused(b"nonsense").await;
+    }
+    assert_eq!(refused_messages(&recorder, "bad_frame"), 12);
+
+    let mut agent = server.start_agent().await;
+    let line = agent.seal(LOG);
+    for _ in 0..13 {
+        agent.send_raw_frame(&line).await;
+    }
+    for _ in 0..12 {
+        agent.send(b"1:/no-separator").await;
+    }
+    assert_next_reply_is_pong(&mut agent).await;
+    server.next_event().await;
+    assert_eq!(refused_messages(&recorder, "replayed"), 12);
+
+    let log = log();
+    let warnings = |what: &str| {
+        let found = log.lines().filter(|line| line.contains(what));
+        found
+            .inspect(|line| assert!(line.contains("suppressed=0"), "{line}"))
+            .count()
+    };
+    assert_eq!(warnings("connection refused"), 10, "{log}");
+    assert!(log.contains("127.0.0.2:"), "{log}");
+    assert_eq!(warnings("replayed message skipped"), 10, "{log}");
+    // Bad messages are one kind, whether they end the connection or not.
+    let bad = warnings("closing agent connection") + warnings("event skipped");
+    assert_eq!(bad, 10, "{log}");
+}
 #[tokio::test]
 async fn connection_waiting_for_room_can_be_replaced() {
     let mut server = start_with(small_queue).await;
@@ -1479,9 +1646,14 @@ async fn reconnect_storm_leaves_room_for_other_connections() {
     let server = start_with(small_queue).await;
     let _busy = server.start_blocked_agent(8).await;
     // More than the server has connection slots. None of them can register.
+    let mut newest = server.connect().await;
+    newest.send(STARTUP).await;
     for _ in 0..300 {
         let mut agent = server.connect().await;
         agent.send(STARTUP).await;
+        // The older one is closed once the server has read the new message.
+        assert_eq!(newest.recv().await, None);
+        newest = agent;
     }
 
     let mut other = server.connect().await;

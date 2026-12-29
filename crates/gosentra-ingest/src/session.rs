@@ -46,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 use crate::counter::TxCounter;
 use crate::directory::{Agent, AgentDirectory};
 use crate::dump::FrameDump;
+use crate::limits::{LogLimits, Slot};
 use crate::queue::{EventQueue, IngestEvent, LogEvent, QueueRoom};
 use crate::remoted::{Claim, Registry};
 
@@ -55,7 +56,7 @@ const PONG: &[u8] = b"#pong";
 const RSYNC_QUEUE: char = '5';
 
 /// Time a connection has to send its first valid message.
-const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bytes that may wait to be written to one agent.
 const OUTBOUND_BYTES: usize = 1 << 20;
 /// Counted for each of these messages on top of its payload.
@@ -117,7 +118,11 @@ pub(crate) enum SessionError {
 }
 
 impl SessionError {
-    pub(crate) fn log(&self, peer: SocketAddr) {
+    /// Counts a refused message and reports why the connection ended.
+    pub(crate) fn log(&self, peer: SocketAddr, logs: &LogLimits) {
+        if let Some(reason) = self.refusal_reason() {
+            count_refused_message(reason);
+        }
         // The error may quote the peer's bytes, so only its escaped form is logged.
         match self {
             // `Remoted::run` reports the sessions that it cuts.
@@ -127,19 +132,50 @@ impl SessionError {
             Self::Idle | Self::Revoked => {
                 tracing::info!(%peer, error = ?self, "closing agent connection");
             }
-            Self::Replayed { is_live: true, .. } => tracing::warn!(
-                %peer,
-                error = ?self,
-                "closing agent connection: an old message while the agent is connected"
-            ),
-            Self::Replayed { is_live: false, .. } => tracing::warn!(
-                %peer,
-                error = ?self,
-                "closing agent connection: a replayed message, or the agent was restored from \
-                 an old copy and needs `gosentra agent reset-counter`"
-            ),
+            Self::Replayed { is_live: true, .. } => {
+                if let Some(suppressed) = logs.refused_counter.allow() {
+                    tracing::warn!(
+                        %peer,
+                        error = ?self,
+                        suppressed,
+                        "closing agent connection: an old message while the agent is connected"
+                    );
+                }
+            }
+            Self::Replayed { is_live: false, .. } => {
+                if let Some(suppressed) = logs.refused_counter.allow() {
+                    tracing::warn!(
+                        %peer,
+                        error = ?self,
+                        suppressed,
+                        "closing agent connection: a replayed message, or the agent was \
+                         restored from an old copy and needs `gosentra agent reset-counter`"
+                    );
+                }
+            }
             Self::Store(_) => tracing::error!(%peer, error = ?self, "closing agent connection"),
-            _ => tracing::warn!(%peer, error = ?self, "closing agent connection"),
+            _ => {
+                let kind = if self.is_unopened_message() {
+                    &logs.bad_message
+                } else {
+                    &logs.bad_connection
+                };
+                if let Some(suppressed) = kind.allow() {
+                    tracing::warn!(%peer, error = ?self, suppressed, "closing agent connection");
+                }
+            }
+        }
+    }
+
+    /// What to count the message under that made the server end the connection,
+    /// if one did.
+    fn refusal_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Replayed { .. } => Some("replayed"),
+            Self::UnknownAgent(_) => Some("unknown_agent"),
+            Self::Undecodable { .. } => Some("undecodable"),
+            Self::Frame(_) | Self::MissingAgentId | Self::AgentIdChanged(_) => Some("bad_frame"),
+            _ => None,
         }
     }
 
@@ -187,8 +223,8 @@ fn is_event(payload: &[u8]) -> bool {
     }
 }
 
-fn count_replayed() {
-    metrics::counter!("gosentra_messages_refused_total", "reason" => "replayed").increment(1);
+fn count_refused_message(reason: &'static str) {
+    metrics::counter!("gosentra_messages_refused_total", "reason" => reason).increment(1);
 }
 
 /// What others need to know of a connection that is bound to an agent.
@@ -317,14 +353,17 @@ pub(crate) struct Service {
     pub(crate) idle_timeout: Duration,
     pub(crate) probe_rsync_no_data: bool,
     pub(crate) dump: Option<FrameDump>,
+    pub(crate) logs: LogLimits,
 }
 
 impl Service {
-    /// Handles one connection until it ends.
+    /// Handles one connection until it ends. `slot` is held until the first
+    /// valid message.
     pub(crate) async fn serve(
         &self,
         stream: TcpStream,
         peer: SocketAddr,
+        slot: Slot,
         shutdown: &CancellationToken,
     ) -> Result<(), SessionError> {
         let (reader, mut writer) = stream.into_split();
@@ -339,6 +378,7 @@ impl Service {
         let Some(first) = first else {
             return Ok(());
         };
+        drop(slot);
 
         let (session, queued) = Session::new(first.agent.clone(), peer, shutdown);
         let guard = SessionGuard {
@@ -349,7 +389,6 @@ impl Service {
             Ok(counter) => counter,
             Err(err) => {
                 if matches!(err, SessionError::Replayed { .. }) {
-                    count_replayed();
                     return Err(err);
                 }
                 if is_event(&first.payload) {
@@ -532,8 +571,12 @@ impl Service {
                 }
                 let message = self.open(&frame, Some(agent)).await?;
                 if !agent.window().accept(message.seq) {
-                    count_replayed();
-                    tracing::warn!(agent_id = ?agent.id, seq = message.seq, "replayed message skipped");
+                    count_refused_message("replayed");
+                    if let Some(suppressed) = self.logs.refused_counter.allow() {
+                        let seq = message.seq;
+                        let agent_id = &agent.id;
+                        tracing::warn!(?agent_id, seq, suppressed, "replayed message skipped");
+                    }
                     continue;
                 }
                 agent.seen(message.received_at);
@@ -673,7 +716,9 @@ impl Service {
             Ok(event) => event,
             Err(err) => {
                 count_dropped_event("malformed");
-                tracing::warn!(agent_id = ?id, error = ?err, "event skipped");
+                if let Some(suppressed) = self.logs.bad_message.allow() {
+                    tracing::warn!(agent_id = ?id, error = ?err, suppressed, "event skipped");
+                }
                 return Ok(());
             }
         };
@@ -722,7 +767,9 @@ impl Service {
             Ok(_) => {}
             Err(err) => {
                 count_dropped_event("malformed");
-                tracing::warn!(agent_id = ?id, error = ?err, "rsync message skipped");
+                if let Some(suppressed) = self.logs.bad_message.allow() {
+                    tracing::warn!(agent_id = ?id, error = ?err, suppressed, "rsync message skipped");
+                }
             }
         }
         Ok(())

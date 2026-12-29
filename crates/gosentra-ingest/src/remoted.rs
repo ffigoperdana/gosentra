@@ -14,17 +14,22 @@ use gosentra_proto::secure::MAX_PAYLOAD;
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::directory::AgentDirectory;
 use crate::dump::FrameDump;
+use crate::limits::{LogLimits, Slots, refuse_connection};
 use crate::queue::{EventQueue, IngestEvent, QueueLimits};
 use crate::session::{Outbound, Service, Session, SessionError};
 
-/// Connections served at once; further ones wait in the listen backlog.
-const MAX_CONNECTIONS: u32 = 256;
+/// Connections that have not proven to be from an agent, at once; further ones
+/// are closed. Those that have need no limit, as there are at most two per agent.
+const MAX_UNAUTHENTICATED: usize = 256;
+/// How many of them may come from one address.
+const MAX_PER_ADDRESS: usize = 16;
 /// Pause after a failed `accept`, so running out of descriptors cannot spin.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// Time that all sessions together get to drain when the server stops.
@@ -95,6 +100,7 @@ impl Remoted {
                 idle_timeout: cfg.idle_timeout,
                 probe_rsync_no_data: cfg.probe_rsync_no_data,
                 dump,
+                logs: LogLimits::default(),
             }),
         };
         Ok((remoted, receiver))
@@ -113,23 +119,20 @@ impl Remoted {
     /// Serves agents until `shutdown` is cancelled. Then it drains the sessions
     /// for at most 5 seconds and ends those that are left.
     pub async fn run(self, shutdown: CancellationToken) {
-        let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
-        loop {
-            let next = async {
-                let permit = limit.clone().acquire_owned().await;
-                (permit, self.listener.accept().await)
-            };
-            let Some((permit, accepted)) = shutdown.run_until_cancelled(next).await else {
-                break;
-            };
+        let slots = Slots::new(MAX_UNAUTHENTICATED, MAX_PER_ADDRESS);
+        let connections = TaskTracker::new();
+        while let Some(accepted) = shutdown.run_until_cancelled(self.listener.accept()).await {
             match accepted {
                 Ok((stream, peer)) => {
+                    let Some(slot) = slots.try_take(peer.ip()) else {
+                        refuse_connection("remoted", peer, &self.service.logs.bad_connection);
+                        continue;
+                    };
                     let service = self.service.clone();
                     let shutdown = shutdown.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        if let Err(err) = service.serve(stream, peer, &shutdown).await {
-                            err.log(peer);
+                    connections.spawn(async move {
+                        if let Err(err) = service.serve(stream, peer, slot, &shutdown).await {
+                            err.log(peer, &service.logs);
                         }
                     });
                 }
@@ -142,15 +145,14 @@ impl Remoted {
         // Refuses new connections while the sessions are drained.
         drop(self.listener);
 
-        // Each connection holds one permit until its task is done.
-        let all_done = || limit.acquire_many(MAX_CONNECTIONS);
-        if timeout(SHUTDOWN_DRAIN, all_done()).await.is_err() {
+        connections.close();
+        if timeout(SHUTDOWN_DRAIN, connections.wait()).await.is_err() {
             let sessions = self.service.registry.cut_all();
             // Zero if only a connection without a session is still closing.
             if sessions > 0 {
                 tracing::warn!(sessions, "agent sessions were cut before they were drained");
             }
-            let _ = all_done().await;
+            connections.wait().await;
         }
     }
 }
