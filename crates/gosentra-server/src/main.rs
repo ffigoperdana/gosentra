@@ -271,7 +271,8 @@ fn log_event(event: &IngestEvent) {
     }
 }
 
-/// The trimmed first line of `path`. Errors never quote the file's content.
+/// The trimmed first line of `path`, without the byte order mark that Windows
+/// editors may put in front. Errors never quote the file's content.
 fn read_password(path: &Path) -> Result<String, String> {
     let text = fs::read_to_string(path).map_err(|err| {
         format!(
@@ -279,6 +280,7 @@ fn read_password(path: &Path) -> Result<String, String> {
             path.display()
         )
     })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let password = text.lines().next().unwrap_or_default().trim();
     if password.is_empty() {
         return Err(format!(
@@ -297,4 +299,61 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     builder
         .create(path)
         .map_err(|err| io::Error::new(err.kind(), format!("creating {}: {err}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `read_password` answers for a file holding `content`.
+    fn read(content: &str) -> Result<String, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enroll.pass");
+        fs::write(&path, content).unwrap();
+        read_password(&path)
+    }
+
+    // What `Set-Content -Encoding utf8` writes on Windows PowerShell 5.1.
+    #[test]
+    fn password_file_with_bom_and_crlf() {
+        assert_eq!(read("\u{feff}test-pass\r\n").as_deref(), Ok("test-pass"));
+    }
+
+    #[test]
+    fn only_the_first_line_is_the_password() {
+        assert_eq!(read("test-pass\nsecond\n").as_deref(), Ok("test-pass"));
+    }
+
+    #[test]
+    fn password_is_trimmed() {
+        assert_eq!(read("  test-pass \t\n").as_deref(), Ok("test-pass"));
+    }
+
+    #[test]
+    fn password_file_without_a_password_is_an_error() {
+        for content in ["", "\u{feff}", "\u{feff}\r\n", "  \nhunter2-secret\n"] {
+            let err = read(content).expect_err("no password on the first line");
+            assert!(err.contains("has no password"), "{err}");
+            assert!(!err.contains("hunter2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn missing_password_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_password(&dir.path().join("enroll.pass")).expect_err("no file");
+        assert!(
+            err.starts_with("reading the enrollment password file "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn unreadable_content_is_not_quoted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enroll.pass");
+        fs::write(&path, b"hunter2-secret\xff\n").unwrap();
+        let err = read_password(&path).expect_err("not UTF-8");
+        assert!(!err.contains("hunter2"), "{err}");
+    }
 }

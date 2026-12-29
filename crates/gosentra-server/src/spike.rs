@@ -486,7 +486,9 @@ mod tests {
     async fn ar_validates_input() {
         let fixture = Fixture::new().await;
         assert_eq!(
-            fixture.post_ar("042", "firewall-drop", "1.2.3.4; id").await,
+            fixture
+                .post_ar("042", "firewall-drop", "203.0.113.7; id")
+                .await,
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(
