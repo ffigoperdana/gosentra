@@ -126,6 +126,35 @@ fn a_request_without_protocol_shows_its_url() {
     }
 }
 
+/// nginx served all of these, and logged the URL without the spaces as
+/// `$request_uri`.
+#[test]
+fn a_request_with_extra_spaces_shows_its_url() {
+    for (line, url) in [
+        (
+            r#"203.0.113.7 - - [29/Dec/2026:18:30:54 +0000] "GET  /before HTTP/1.1" 404 5 "-" "-""#,
+            "/before",
+        ),
+        (
+            r#"203.0.113.7 - - [29/Dec/2026:18:30:54 +0000] "GET /between  HTTP/1.1" 404 5 "-" "-""#,
+            "/between",
+        ),
+        (
+            r#"203.0.113.7 - - [29/Dec/2026:18:30:54 +0000] "GET /after HTTP/1.1 " 404 5 "-" "-""#,
+            "/after",
+        ),
+        (
+            r#"203.0.113.7 - - [29/Dec/2026:18:30:54 +0000] "GET /trailing " 404 5 "-" "-""#,
+            "/trailing",
+        ),
+    ] {
+        let event = decode(Decoder::NginxAccess, line);
+        assert_eq!(event.method.as_deref(), Some("GET"));
+        assert_eq!(event.url.as_deref(), Some(url));
+        assert_eq!((event.status_code, event.bytes), (Some(404), Some(5)));
+    }
+}
+
 /// Fails if the file changes without a new line from nginx above.
 #[test]
 fn the_log_format_file_has_the_fields_of_the_line() {

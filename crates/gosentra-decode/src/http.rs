@@ -107,18 +107,24 @@ fn until_quote(text: &str) -> Option<(&str, &str)> {
         .filter(|(field, _)| !field.ends_with('\\'))
 }
 
+/// Reads a request line as leniently as nginx serves it, so that extra spaces
+/// do not hide the URL. Older versions also serve URLs with spaces inside.
 fn method_and_url(request: &str) -> Option<(&str, &str)> {
-    let mut parts = request.split(' ');
-    let (method, url, protocol) = (parts.next()?, parts.next()?, parts.next());
-    let well_formed = parts.next().is_none()
-        && !method.is_empty()
-        // What nginx itself accepts, or an odd method would hide the URL.
-        && method.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'-' | b'_'))
-        && match protocol {
-            Some(protocol) => !url.is_empty() && protocol.starts_with("HTTP/"),
-            // HTTP/0.9, which nginx still serves.
-            None => url.starts_with('/'),
-        };
+    let (method, rest) = request.trim_matches(' ').split_once(' ')?;
+    // What nginx itself accepts, or an odd method would hide the URL.
+    let is_method = |b| matches!(b, b'A'..=b'Z' | b'-' | b'_');
+    if !method.bytes().all(is_method) {
+        return None;
+    }
+
+    let rest = rest.trim_start_matches(' ');
+    let (url, last) = rest.rsplit_once(' ').unwrap_or(("", rest));
+    let (url, well_formed) = if last.starts_with("HTTP/") {
+        (url.trim_end_matches(' '), !url.is_empty())
+    } else {
+        // HTTP/0.9 has no protocol, and nginx still serves it.
+        (rest, url.is_empty() && rest.starts_with('/'))
+    };
     well_formed.then_some((method, url))
 }
 
@@ -246,7 +252,7 @@ mod tests {
             r"\x16\x03 /x",
             "get / HTTP/1.1",
             "GET / HTTP/1.1 x",
-            "GET  / HTTP/1.1",
+            "GET HTTP/1.1",
             "GET  HTTP/1.1",
             " / HTTP/1.1",
             "HELLO THERE WORLD",
@@ -265,6 +271,23 @@ mod tests {
         assert_eq!(event.method.as_deref(), Some("GET"));
         assert_eq!(event.url.as_deref(), Some("/x"));
         assert_eq!(event.status_code, Some(404));
+    }
+
+    #[test]
+    fn extra_spaces_do_not_hide_the_url() {
+        for (request, url) in [
+            ("GET  /x HTTP/1.1", "/x"),
+            ("GET /x  HTTP/1.1", "/x"),
+            ("GET /x HTTP/1.1 ", "/x"),
+            ("  GET   /x   HTTP/1.1  ", "/x"),
+            ("GET  /x ", "/x"),
+            ("GET /a b HTTP/1.1", "/a b"),
+            ("GET  /a  b  HTTP/1.1", "/a  b"),
+        ] {
+            let event = decode(&with_request(&format!(r#""{request}" 404 5"#)));
+            assert_eq!(event.method.as_deref(), Some("GET"), "{request}");
+            assert_eq!(event.url.as_deref(), Some(url), "{request}");
+        }
     }
 
     #[test]
@@ -325,7 +348,10 @@ mod tests {
         let event = decode(&format!(
             r#"203.0.113.7 - - [29/Dec/2026:10:00:00 +0700] "GET /{forged} HTTP/1.1" 403 9 "{forged}" "{forged}""#
         ));
-        assert_eq!((event.method, event.url), (None, None));
+        assert_eq!(
+            event.url.as_deref(),
+            Some(r#"/" 200 5 "-" "-" "192.0.2.66""#)
+        );
         assert_eq!((event.status_code, event.bytes), (Some(403), Some(9)));
         assert_eq!(event.forwarded_for, None);
         assert_eq!(
