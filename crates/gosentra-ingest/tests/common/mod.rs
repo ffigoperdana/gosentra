@@ -1,12 +1,18 @@
 //! Shared by the test binaries, none of which uses all of it.
 #![allow(dead_code)]
 
-use std::io::ErrorKind;
+use std::fs;
+use std::io::{self, ErrorKind, Write};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aes::Aes256;
 use bytes::BytesMut;
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::{BlockModeEncrypt, KeyIvInit};
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use gosentra_ingest::AgentDirectory;
 use gosentra_proto::frame::{split_frame, write_frame};
 use gosentra_proto::keys::{AgentKey, DerivedKey};
@@ -16,7 +22,7 @@ use tempfile::TempDir;
 use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -121,6 +127,18 @@ impl FakeAgent {
         msg
     }
 
+    /// A small message, encrypted with the agent's key, that inflates to 1 MiB.
+    pub fn seal_bomb(&self) -> Vec<u8> {
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::best());
+        zlib.write_all(&vec![0; 1 << 20]).unwrap();
+        let plaintext = [&b"!"[..], &zlib.finish().unwrap()].concat();
+        let iv = *b"FEDCBA0987654321";
+        let cipher = cbc::Encryptor::<Aes256>::new(self.key.aes_key().into(), &iv.into());
+        let mut msg = format!("!{}!#AES:", self.id).into_bytes();
+        msg.extend(cipher.encrypt_padded_vec::<Pkcs7>(&plaintext));
+        msg
+    }
+
     pub async fn send(&mut self, payload: &[u8]) {
         let msg = self.seal(payload);
         self.send_raw_frame(&msg).await;
@@ -133,7 +151,39 @@ impl FakeAgent {
     }
 
     pub async fn write_bytes(&mut self, bytes: &[u8]) {
-        self.stream.write_all(bytes).await.unwrap();
+        self.try_write_bytes(bytes).await.unwrap();
+    }
+
+    /// Fails once the server has closed the connection for good.
+    pub async fn try_write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes).await
+    }
+
+    /// Waits until all that was written has arrived at the server's socket,
+    /// whether or not the server has read it.
+    pub async fn wait_until_received(&self) {
+        let port = format!(":{:04X}", self.local_addr().port());
+        let is_received = || {
+            let sockets = fs::read_to_string("/proc/net/tcp").unwrap();
+            sockets.lines().any(|socket| {
+                let fields: Vec<_> = socket.split_whitespace().collect();
+                // The bytes that are not acknowledged, then those not read.
+                fields[1].ends_with(&port) && fields[4].starts_with("00000000:")
+            })
+        };
+        let received = async {
+            while !is_received() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(RECV_TIMEOUT, received)
+            .await
+            .expect("the server's receive buffer is too small for this test");
+    }
+
+    /// Closes the connection with a reset, as after a crash.
+    pub fn reset(self) {
+        self.stream.set_zero_linger().unwrap();
     }
 
     /// The next decoded payload, or `None` once the server has closed.

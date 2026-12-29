@@ -4,7 +4,9 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gosentra_ingest::{AgentDirectory, Authd, AuthdConfig, IngestEvent, Remoted, RemotedConfig};
+use gosentra_ingest::{
+    AgentDirectory, Authd, AuthdConfig, IngestEvent, LogEvent, Remoted, RemotedConfig,
+};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
@@ -15,11 +17,12 @@ use tokio_util::sync::CancellationToken;
 use crate::cli::{ServeArgs, create_private_dir, read_master_key};
 use crate::spike::{MAX_COMPONENT_LEN, SpikeState, router};
 
-/// Events that may wait to be processed.
-const EVENT_BUFFER: usize = 20_000;
-/// Time the servers get to stop. Short, because a half-sent API request would
-/// otherwise delay the exit until `docker stop` kills the process.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Time the servers get to stop: at most 5 seconds in which the agent sessions
+/// are drained, and the rest to process what they have brought in.
+const STOP_TIMEOUT: Duration = Duration::from_secs(6);
+/// Time to save the counters and close the database after that. Both together
+/// stay below the 10 seconds after which `docker stop` kills the process.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How often the counters of received messages are saved. After a crash,
 /// messages of this last while can be replayed.
 const SAVE_COUNTERS_INTERVAL: Duration = Duration::from_secs(10);
@@ -56,7 +59,8 @@ pub async fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let remoted_cfg = RemotedConfig {
         addr: args.remoted_addr,
         probe_rsync_no_data: args.probe_rsync_no_data,
-        event_buffer: EVENT_BUFFER,
+        queue: args.queue_limits(),
+        idle_timeout: args.idle_timeout(),
         dump_frames_dir: args.dump_frames_dir,
     };
     let (remoted, events) = Remoted::bind(remoted_cfg, agents.clone())
@@ -103,7 +107,7 @@ pub async fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     };
     shutdown.cancel();
     let ended = async { while tasks.join_next().await.is_some() {} };
-    if timeout(SHUTDOWN_TIMEOUT, ended).await.is_err() {
+    if timeout(STOP_TIMEOUT, ended).await.is_err() {
         tracing::warn!("servers did not stop in time");
     }
     // Not part of the wait above, which an unfinished API request can use up.
@@ -112,7 +116,7 @@ pub async fn serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         // Also waits for an enrollment that is being saved.
         store.close().await;
     };
-    if timeout(SHUTDOWN_TIMEOUT, close).await.is_err() {
+    if timeout(CLOSE_TIMEOUT, close).await.is_err() {
         tracing::warn!("the database was not closed in time");
     }
 
@@ -149,7 +153,7 @@ async fn save_counters(agents: &AgentDirectory) {
 }
 
 /// Logs each event and hands it to the API state, until the server is gone.
-async fn forward_events(mut events: mpsc::Receiver<IngestEvent>, state: SpikeState) {
+async fn forward_events(mut events: mpsc::UnboundedReceiver<IngestEvent>, state: SpikeState) {
     while let Some(event) = events.recv().await {
         log_event(&event);
         state.apply(event);
@@ -160,21 +164,13 @@ async fn forward_events(mut events: mpsc::Receiver<IngestEvent>, state: SpikeSta
 /// credentials, so they appear at `debug` only.
 fn log_event(event: &IngestEvent) {
     match event {
-        IngestEvent::Connected { agent_id, peer } => {
-            tracing::info!(kind = "connected", ?agent_id, %peer, "event");
-        }
-        IngestEvent::Disconnected { agent_id } => {
-            tracing::info!(kind = "disconnected", ?agent_id, "event");
-        }
-        IngestEvent::Keepalive { agent_id, info } => {
-            tracing::info!(kind = "keepalive", ?agent_id, version = ?info.agent_version, "event");
-        }
-        IngestEvent::Event {
+        IngestEvent::Log(LogEvent {
             agent_id,
             mq,
             location,
             message,
-        } => {
+            ..
+        }) => {
             tracing::info!(
                 kind = "event",
                 ?agent_id,
@@ -192,6 +188,7 @@ fn log_event(event: &IngestEvent) {
         IngestEvent::RsyncState {
             agent_id,
             component,
+            ..
         } => {
             if component.len() <= MAX_COMPONENT_LEN {
                 tracing::info!(kind = "rsync_state", ?agent_id, ?component, "event");

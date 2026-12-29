@@ -800,7 +800,10 @@ dependencies = [
 name = "gosentra-ingest"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "bytes",
+ "cbc",
+ "flate2",
  "gosentra-proto",
  "gosentra-store",
  "hex",

@@ -264,7 +264,7 @@ async fn serve_refuses_another_master_key() {
 }
 
 #[tokio::test]
-async fn serve_saves_the_counters_of_agents_when_it_stops() {
+async fn serve_drains_the_agents_and_saves_their_counters_when_it_stops() {
     let (dir, data_dir) = data_dir();
     succeed(gosentra(&data_dir, ["token", "create"]));
     let store = open_store(&data_dir).await;
@@ -288,10 +288,13 @@ async fn serve_saves_the_counters_of_agents_when_it_stops() {
     };
 
     let mut agent = connect("remoted");
-    let startup = encode(b"#!-agent startup {}", &key.derived(), (3, 42), 1).unwrap();
-    let msg = [&b"!001!"[..], &startup].concat();
-    agent.write_all(&(msg.len() as u32).to_le_bytes()).unwrap();
-    agent.write_all(&msg).unwrap();
+    let send = |agent: &mut TcpStream, payload: &[u8], local| {
+        let body = encode(payload, &key.derived(), (3, local), 1).unwrap();
+        let msg = [&b"!001!"[..], &body].concat();
+        agent.write_all(&(msg.len() as u32).to_le_bytes()).unwrap();
+        agent.write_all(&msg).unwrap();
+    };
+    send(&mut agent, b"#!-agent startup {}", 42);
     agent.read_exact(&mut [0; 4]).expect("no ack");
     // Delays the end of the server until it gives up on the API.
     let mut api_client = connect("spike_api");
@@ -300,7 +303,11 @@ async fn serve_saves_the_counters_of_agents_when_it_stops() {
     let kill = format!("kill {}", server.0.id());
     let killed = Command::new("sh").args(["-c", &kill]).status().unwrap();
     assert!(killed.success());
+    // An agent goes on until it notices that the server has closed.
+    agent.read_to_end(&mut Vec::new()).unwrap();
+    send(&mut agent, b"1:/a:the end", 43);
+    drop(agent);
     assert!(server.wait_at_most(Duration::from_secs(10)).success());
     let agents = store.load_agents(&seal("a1")).await.unwrap();
-    assert_eq!(agents[0].rx_seq, 30_042);
+    assert_eq!(agents[0].rx_seq, 30_043);
 }

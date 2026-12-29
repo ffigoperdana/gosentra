@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Args, Parser, Subcommand, value_parser};
+use gosentra_ingest::QueueLimits;
 use gosentra_store::{KeySeal, Store};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 /// A week: a token should not lie around unused for longer.
 const MAX_TOKEN_MINUTES: u64 = 7 * 24 * 60;
+/// Room in the event queue for one event of any size.
+const MIN_QUEUE_BYTES: usize = 128 << 10;
 
 /// GoSentra manager.
 #[derive(Parser)]
@@ -88,6 +91,28 @@ pub struct ServeArgs {
     )]
     pub spike_api_addr: SocketAddr,
 
+    /// Seconds without a message after which an agent counts as disconnected.
+    /// Agents send one every 20 seconds.
+    #[arg(
+        long,
+        env = "GOSENTRA_AGENT_IDLE_TIMEOUT",
+        value_name = "SECONDS",
+        default_value_t = 120,
+        value_parser = value_parser!(u64).range(1..)
+    )]
+    agent_idle_timeout: u64,
+
+    /// Memory for events that wait to be processed. A single agent can take an
+    /// eighth of it. While there is no room, agents have to wait.
+    #[arg(
+        long,
+        env = "GOSENTRA_EVENT_QUEUE_BYTES",
+        value_name = "BYTES",
+        default_value_t = QueueLimits::default().bytes as u64,
+        value_parser = value_parser!(u64).range(MIN_QUEUE_BYTES as u64..)
+    )]
+    event_queue_bytes: u64,
+
     /// Answer integrity checks with no_data, so agents send their full state.
     #[arg(
         long,
@@ -128,6 +153,20 @@ pub struct ResetCounterArgs {
 
     /// Name of the agent.
     name: String,
+}
+
+impl ServeArgs {
+    pub fn idle_timeout(&self) -> Duration {
+        Duration::from_secs(self.agent_idle_timeout)
+    }
+
+    pub fn queue_limits(&self) -> QueueLimits {
+        let bytes = usize::try_from(self.event_queue_bytes).unwrap_or(usize::MAX);
+        QueueLimits {
+            bytes,
+            bytes_per_agent: (bytes / 8).max(MIN_QUEUE_BYTES),
+        }
+    }
 }
 
 impl DataDir {
@@ -317,6 +356,43 @@ mod tests {
     #[test]
     fn arguments_are_consistent() {
         Cli::command().debug_assert();
+    }
+
+    fn parse_serve(args: &[&str]) -> Result<ServeArgs, clap::Error> {
+        let required = ["gosentra", "serve", "--data-dir=data"];
+        let required = required.into_iter().chain(["--master-key-file=key"]);
+        let cli = Cli::try_parse_from(required.chain(args.iter().copied()))?;
+        match cli.command {
+            Command::Serve(args) => Ok(args),
+            _ => unreachable!("not the serve command"),
+        }
+    }
+
+    #[test]
+    fn an_agent_gets_an_eighth_of_the_queue_but_room_for_any_event() {
+        let limits = |args: &[&str]| {
+            let QueueLimits {
+                bytes,
+                bytes_per_agent,
+            } = parse_serve(args).unwrap().queue_limits();
+            (bytes, bytes_per_agent)
+        };
+        assert_eq!(limits(&[]), (33_554_432, 4_194_304));
+        assert_eq!(
+            limits(&["--event-queue-bytes=8388608"]),
+            (8_388_608, 1_048_576)
+        );
+        assert_eq!(limits(&["--event-queue-bytes=131072"]), (131_072, 131_072));
+        assert!(parse_serve(&["--event-queue-bytes=131071"]).is_err());
+    }
+
+    #[test]
+    fn agent_idle_timeout_is_in_seconds() {
+        let idle_timeout = |args: &[&str]| parse_serve(args).unwrap().idle_timeout();
+        assert_eq!(idle_timeout(&[]), Duration::from_secs(120));
+        let args = ["--agent-idle-timeout=30"];
+        assert_eq!(idle_timeout(&args), Duration::from_secs(30));
+        assert!(parse_serve(&["--agent-idle-timeout=0"]).is_err());
     }
 
     #[test]

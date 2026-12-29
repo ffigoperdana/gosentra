@@ -8,10 +8,9 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gosentra_ingest::{AgentDirectory, IngestEvent, RemotedHandle, SendError};
+use gosentra_ingest::{AgentDirectory, IngestEvent, LogEvent, RemotedHandle, SendError};
 use gosentra_proto::ar::execd_message;
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 /// Events kept in memory; older ones are dropped.
@@ -26,7 +25,7 @@ const ORIGIN: &str = "gosentra";
 const MAX_COMPONENTS: usize = 32;
 pub const MAX_COMPONENT_LEN: usize = 64;
 
-/// What the API knows about the agents, filled from [`SpikeState::apply`].
+/// What the API works with.
 #[derive(Clone)]
 pub struct SpikeState {
     handle: RemotedHandle,
@@ -34,26 +33,17 @@ pub struct SpikeState {
     observed: Arc<Mutex<Observed>>,
 }
 
+/// Filled from [`SpikeState::apply`].
 #[derive(Default)]
 struct Observed {
-    /// By agent id.
-    agents: HashMap<String, AgentState>,
+    /// State messages received, by agent id and component.
+    state_rows: HashMap<Arc<str>, BTreeMap<String, u64>>,
     /// Oldest first.
     events: VecDeque<StoredEvent>,
 }
 
-#[derive(Default, Clone)]
-struct AgentState {
-    connected: bool,
-    last_keepalive: Option<OffsetDateTime>,
-    version: Option<String>,
-    uname: Option<String>,
-    /// State messages received, by component.
-    state_rows: BTreeMap<String, u64>,
-}
-
 struct StoredEvent {
-    agent_id: String,
+    agent_id: Arc<str>,
     mq: char,
     location: String,
     message: Vec<u8>,
@@ -69,50 +59,43 @@ impl SpikeState {
     }
 
     /// Records what an agent reported.
-    pub fn apply(&self, ev: IngestEvent) {
-        let mut observed = self.lock();
-        match ev {
-            IngestEvent::Connected { agent_id, .. } => {
-                observed.agents.entry(agent_id).or_default().connected = true;
-            }
-            IngestEvent::Disconnected { agent_id } => {
-                observed.agents.entry(agent_id).or_default().connected = false;
-            }
-            IngestEvent::Keepalive { agent_id, info } => {
-                let agent = observed.agents.entry(agent_id).or_default();
-                agent.last_keepalive = Some(OffsetDateTime::now_utc());
-                agent.version = info.agent_version;
-                agent.uname = Some(info.uname);
-            }
-            IngestEvent::Event {
+    pub fn apply(&self, event: IngestEvent) {
+        match event {
+            IngestEvent::Log(LogEvent {
                 agent_id,
                 mq,
                 location,
                 message,
-            } => {
-                if observed.events.len() == MAX_EVENTS {
-                    observed.events.pop_front();
-                }
-                observed.events.push_back(StoredEvent {
-                    agent_id,
-                    mq,
-                    location,
-                    message,
-                });
-            }
+                ..
+            }) => self.store_event(StoredEvent {
+                agent_id,
+                mq,
+                location,
+                message,
+            }),
             IngestEvent::RsyncState {
                 agent_id,
                 component,
-            } => {
-                let agent = observed.agents.entry(agent_id).or_default();
-                if let Some(rows) = agent.state_rows.get_mut(&component) {
-                    *rows += 1;
-                } else if agent.state_rows.len() < MAX_COMPONENTS
-                    && component.len() <= MAX_COMPONENT_LEN
-                {
-                    agent.state_rows.insert(component, 1);
-                }
-            }
+                ..
+            } => self.count_state_row(agent_id, component),
+        }
+    }
+
+    fn store_event(&self, event: StoredEvent) {
+        let events = &mut self.lock().events;
+        if events.len() == MAX_EVENTS {
+            events.pop_front();
+        }
+        events.push_back(event);
+    }
+
+    fn count_state_row(&self, agent_id: Arc<str>, component: String) {
+        let mut observed = self.lock();
+        let components = observed.state_rows.entry(agent_id).or_default();
+        if let Some(rows) = components.get_mut(&component) {
+            *rows += 1;
+        } else if components.len() < MAX_COMPONENTS && component.len() <= MAX_COMPONENT_LEN {
+            components.insert(component, 1);
         }
     }
 
@@ -142,7 +125,8 @@ struct AgentView {
     id: String,
     name: String,
     connected: bool,
-    last_keepalive: Option<String>,
+    /// This and what follows is only known of a connected agent.
+    last_seen_at: Option<String>,
     version: Option<String>,
     uname: Option<String>,
     state_rows: BTreeMap<String, u64>,
@@ -151,21 +135,23 @@ struct AgentView {
 /// Every enrolled agent, whether or not it has connected.
 async fn agents(State(state): State<SpikeState>) -> Json<Vec<AgentView>> {
     let enrolled = state.agents.list();
+    let sessions = state.handle.sessions();
     let observed = state.lock();
     let views = enrolled
         .into_iter()
-        .map(|enrolled| {
-            let agent = observed.agents.get(&*enrolled.id);
-            let agent = agent.cloned().unwrap_or_default();
+        .map(|agent| {
+            let session = sessions.iter().find(|session| session.agent_id == agent.id);
+            let keepalive = session.and_then(|session| session.keepalive.as_ref());
+            let state_rows = observed.state_rows.get(&agent.id);
             AgentView {
-                id: enrolled.id.to_string(),
-                name: enrolled.name.to_string(),
-                connected: agent.connected,
+                id: agent.id.to_string(),
+                name: agent.name.to_string(),
+                connected: session.is_some(),
                 // Only fails for years that do not fit four digits.
-                last_keepalive: agent.last_keepalive.and_then(|t| t.format(&Rfc3339).ok()),
-                version: agent.version,
-                uname: agent.uname,
-                state_rows: agent.state_rows,
+                last_seen_at: session.and_then(|s| s.last_seen_at.format(&Rfc3339).ok()),
+                version: keepalive.and_then(|info| info.agent_version.clone()),
+                uname: keepalive.map(|info| info.uname.clone()),
+                state_rows: state_rows.cloned().unwrap_or_default(),
             }
         })
         .collect();
@@ -206,7 +192,7 @@ async fn events(
                 .as_deref()
                 .is_none_or(|text| message.contains(text));
             wanted.then(|| EventView {
-                agent_id: event.agent_id.clone(),
+                agent_id: event.agent_id.to_string(),
                 mq: event.mq,
                 location: event.location.clone(),
                 message: message.into_owned(),
@@ -262,15 +248,23 @@ async fn active_response(
 mod tests {
     use std::net::SocketAddr;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use axum::Router;
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode, header};
-    use gosentra_ingest::{AgentDirectory, IngestEvent, Remoted, RemotedConfig};
-    use gosentra_proto::control::Keepalive;
+    use gosentra_ingest::{AgentDirectory, IngestEvent, QueueLimits, Remoted, RemotedConfig};
+    use gosentra_proto::keys::AgentKey;
+    use gosentra_proto::secure::encode;
     use gosentra_store::{KeySeal, Store};
     use serde_json::{Value, json};
     use tempfile::TempDir;
+    use time::OffsetDateTime;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::time::{sleep, timeout};
+    use tokio_util::sync::CancellationToken;
     use tower::ServiceExt;
 
     use super::*;
@@ -280,10 +274,13 @@ mod tests {
         store: Store,
         agents: Arc<AgentDirectory>,
         state: SpikeState,
+        /// Where agents can connect, and what they send.
+        addr: SocketAddr,
+        events: UnboundedReceiver<IngestEvent>,
     }
 
     impl Fixture {
-        /// State around a bound server that no agent connects to.
+        /// State around a running server.
         async fn new() -> Fixture {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open(&dir.path().join("gosentra.db")).await.unwrap();
@@ -293,26 +290,31 @@ mod tests {
             let cfg = RemotedConfig {
                 addr: SocketAddr::from(([127, 0, 0, 1], 0)),
                 probe_rsync_no_data: false,
-                event_buffer: 16,
+                queue: QueueLimits::default(),
+                idle_timeout: Duration::from_secs(120),
                 dump_frames_dir: None,
             };
-            let (remoted, _events) = Remoted::bind(cfg, agents.clone()).await.unwrap();
+            let (remoted, events) = Remoted::bind(cfg, agents.clone()).await.unwrap();
             let state = SpikeState::new(remoted.handle(), agents.clone());
+            let addr = remoted.local_addr();
+            tokio::spawn(remoted.run(CancellationToken::new()));
             Fixture {
                 _dir: dir,
                 store,
                 agents,
                 state,
+                addr,
+                events,
             }
         }
 
-        async fn enroll(&self, name: &str) {
-            let ttl = std::time::Duration::from_secs(3600);
+        async fn enroll(&self, name: &str) -> AgentKey {
+            let ttl = Duration::from_secs(3600);
             let new = self
                 .store
                 .create_token(None, ttl, OffsetDateTime::now_utc());
             let token = new.await.unwrap().token;
-            self.agents.enroll(Some(&token), name).await.unwrap();
+            self.agents.enroll(Some(&token), name).await.unwrap()
         }
 
         fn router(&self) -> Router {
@@ -345,15 +347,6 @@ mod tests {
                 .unwrap();
             self.send(request).await.0
         }
-
-        fn event(&self, mq: char, location: &str, message: &[u8]) {
-            self.state.apply(IngestEvent::Event {
-                agent_id: "001".to_owned(),
-                mq,
-                location: location.to_owned(),
-                message: message.to_vec(),
-            });
-        }
     }
 
     #[tokio::test]
@@ -376,7 +369,7 @@ mod tests {
                 "id": "001",
                 "name": "web01",
                 "connected": false,
-                "last_keepalive": null,
+                "last_seen_at": null,
                 "version": null,
                 "uname": null,
                 "state_rows": {},
@@ -385,41 +378,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_updates_agent_and_events() {
-        let fixture = Fixture::new().await;
-        fixture.enroll("web01").await;
-        let agent_id = || "001".to_owned();
-
-        fixture.state.apply(IngestEvent::Connected {
-            agent_id: agent_id(),
-            peer: SocketAddr::from(([192, 0, 2, 10], 40000)),
-        });
-        fixture.state.apply(IngestEvent::Keepalive {
-            agent_id: agent_id(),
-            info: Keepalive {
-                uname: "Linux |web01.example.internal".to_owned(),
-                agent_version: Some("v4.14.12".to_owned()),
-                config_md5: None,
-                merged_sum: None,
-                agent_ip: None,
-            },
-        });
-        fixture.event('1', "/var/log/test/access.log", b"GET /gosentra-e2e-1");
-        for _ in 0..2 {
-            fixture.state.apply(IngestEvent::RsyncState {
-                agent_id: agent_id(),
-                component: "fim_file".to_owned(),
-            });
+    async fn shows_what_a_connected_agent_reports() {
+        let mut fixture = Fixture::new().await;
+        let key = fixture.enroll("web01").await;
+        let mut agent = TcpStream::connect(fixture.addr).await.unwrap();
+        let payloads = [
+            &b"#!-Linux |web01.example.internal - Wazuh v4.14.12\n"[..],
+            b"1:/var/log/test/access.log:GET /gosentra-e2e-1",
+            br#"5:syscheck:{"component":"fim_file","type":"state","data":{}}"#,
+            br#"5:syscheck:{"component":"fim_file","type":"state","data":{}}"#,
+        ];
+        for (n, payload) in (1..).zip(payloads) {
+            let body = encode(payload, &key.derived(), (0, n), 1).unwrap();
+            let msg = [&b"!001!"[..], &body].concat();
+            agent.write_u32_le(msg.len() as u32).await.unwrap();
+            agent.write_all(&msg).await.unwrap();
+        }
+        for _ in 0..3 {
+            let event = timeout(Duration::from_secs(5), fixture.events.recv());
+            fixture.state.apply(event.await.unwrap().unwrap());
         }
 
         let agents = fixture.get_json("/spike/agents").await;
-        let agent = &agents[0];
-        assert_eq!(agent["connected"], true);
-        assert_eq!(agent["version"], "v4.14.12");
-        assert_eq!(agent["uname"], "Linux |web01.example.internal");
-        assert_eq!(agent["state_rows"]["fim_file"], 2);
-        let keepalive = agent["last_keepalive"].as_str().unwrap();
-        OffsetDateTime::parse(keepalive, &Rfc3339).unwrap();
+        let view = &agents[0];
+        assert_eq!(view["connected"], true);
+        assert_eq!(view["version"], "v4.14.12");
+        assert_eq!(
+            view["uname"],
+            "Linux |web01.example.internal - Wazuh v4.14.12"
+        );
+        assert_eq!(view["state_rows"]["fim_file"], 2);
+        let last_seen_at = view["last_seen_at"].as_str().unwrap();
+        OffsetDateTime::parse(last_seen_at, &Rfc3339).unwrap();
 
         let found = fixture
             .get_json("/spike/events?mq=1&contains=gosentra-e2e-1")
@@ -438,18 +428,27 @@ mod tests {
         let other_queue = fixture.get_json("/spike/events?mq=4").await;
         assert_eq!(other_queue, json!([]));
 
-        fixture.state.apply(IngestEvent::Disconnected {
-            agent_id: agent_id(),
-        });
-        let agents = fixture.get_json("/spike/agents").await;
-        assert_eq!(agents[0]["connected"], false);
+        drop(agent);
+        let is_disconnected = async {
+            while fixture.get_json("/spike/agents").await[0]["connected"] == true {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(5), is_disconnected)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn event_buffer_is_bounded() {
         let fixture = Fixture::new().await;
         for n in 0..1500 {
-            fixture.event('1', "test", format!("line {n}").as_bytes());
+            fixture.state.store_event(StoredEvent {
+                agent_id: "001".into(),
+                mq: '1',
+                location: "test".to_owned(),
+                message: format!("line {n}").into_bytes(),
+            });
         }
 
         let events = fixture.get_json("/spike/events?limit=500").await;
@@ -473,10 +472,7 @@ mod tests {
         let fixture = Fixture::new().await;
         fixture.enroll("web01").await;
         let state_row = |component: String| {
-            fixture.state.apply(IngestEvent::RsyncState {
-                agent_id: "001".to_owned(),
-                component,
-            });
+            fixture.state.count_state_row("001".into(), component);
         };
 
         let too_long = "a".repeat(65);

@@ -21,6 +21,9 @@ tokio-util = "0.7.20"
 tracing = "0.1.45"
 
 [dev-dependencies]
+aes = "0.9.4"
+cbc = { version = "0.2.1", features = ["alloc"] }
+flate2 = "1.2.0"
 metrics-util = { version = "0.21.0", default-features = false, features = ["debugging"] }
 regex = "1.13.2"
 tempfile = "3.27.0"

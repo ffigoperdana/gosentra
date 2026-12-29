@@ -11,6 +11,8 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::queue::AgentShare;
+
 /// An enrolled agent.
 #[derive(Debug)]
 pub struct Agent {
@@ -21,6 +23,9 @@ pub struct Agent {
     pub(crate) revoked: CancellationToken,
     /// Which messages of the agent have been received, over all connections.
     window: std::sync::Mutex<ReplayWindow>,
+    /// When the newest message came in, over all connections.
+    last_seen_at: std::sync::Mutex<Option<OffsetDateTime>>,
+    pub(crate) queue_share: AgentShare,
 }
 
 impl Agent {
@@ -32,6 +37,8 @@ impl Agent {
             key: key.derived(),
             revoked: CancellationToken::new(),
             window: std::sync::Mutex::new(ReplayWindow::starting_at(rx_seq)),
+            last_seen_at: std::sync::Mutex::default(),
+            queue_share: AgentShare::default(),
         }
     }
 
@@ -40,6 +47,21 @@ impl Agent {
         // Nothing can panic halfway through a change, so a poisoned lock is
         // still consistent.
         self.window.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a message that is genuine and not a replay.
+    pub(crate) fn seen(&self, at: OffsetDateTime) {
+        *self.last_seen() = Some(at);
+    }
+
+    /// `None` until the first message since the server started.
+    pub(crate) fn last_seen_at(&self) -> Option<OffsetDateTime> {
+        *self.last_seen()
+    }
+
+    fn last_seen(&self) -> MutexGuard<'_, Option<OffsetDateTime>> {
+        let last_seen_at = self.last_seen_at.lock();
+        last_seen_at.unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -113,21 +135,9 @@ impl AgentDirectory {
         Ok(())
     }
 
-    /// Restarts the counter of `agent` at `seq`, if an operator has asked for
-    /// that. Returns `false` if not.
-    pub(crate) async fn reset_counter(&self, agent: &Agent, seq: u64) -> Result<bool, StoreError> {
-        if !self.store.take_counter_reset(&agent.id).await? {
-            return Ok(false);
-        }
-        *agent.window() = ReplayWindow::starting_at(seq);
-        // Right away: the request is used up, so after a crash the agent would
-        // be locked out again.
-        self.save_counters().await?;
-        Ok(true)
-    }
-
-    /// Drops the request for a counter reset. Returns `false` if there is none.
-    pub(crate) async fn withdraw_counter_reset(&self, agent: &Agent) -> Result<bool, StoreError> {
+    /// Takes the request of an operator to reset the counter of `agent`.
+    /// Returns `false` if there is none.
+    pub(crate) async fn take_counter_reset(&self, agent: &Agent) -> Result<bool, StoreError> {
         self.store.take_counter_reset(&agent.id).await
     }
 

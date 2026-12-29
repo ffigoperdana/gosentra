@@ -4,9 +4,13 @@
 pub mod authd;
 mod counter;
 pub mod directory;
+mod dump;
 mod fsutil;
+mod queue;
 pub mod remoted;
+mod session;
 
 pub use authd::{Authd, AuthdConfig};
 pub use directory::{Agent, AgentDirectory};
-pub use remoted::{IngestEvent, Remoted, RemotedConfig, RemotedHandle, SendError};
+pub use queue::{IngestEvent, LogEvent, QueueLimits, QueueRoom};
+pub use remoted::{Remoted, RemotedConfig, RemotedHandle, SendError, SessionInfo};
