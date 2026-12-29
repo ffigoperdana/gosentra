@@ -4,8 +4,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use gosentra_proto::keys::AgentKey;
 use gosentra_proto::secure::encode;
@@ -46,6 +47,30 @@ fn serve(data_dir: &Path, key_file: &Path) -> Command {
         "--spike-api-addr=127.0.0.1:0",
     ];
     command(data_dir, &args)
+}
+
+/// A process that is killed if the test ends before it does.
+struct Running(Child);
+
+impl Running {
+    fn wait_at_most(&mut self, limit: Duration) -> ExitStatus {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "still running after {limit:?}");
+            sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Both fail if the process has ended, which is fine.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Requires success and returns stdout and stderr.
@@ -248,11 +273,9 @@ async fn serve_saves_the_counters_of_agents_when_it_stops() {
 
     let key_file = dir.path().join("master.key");
     fs::write(&key_file, "a1".repeat(32)).unwrap();
-    let mut server = serve(&data_dir, &key_file)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut log = BufReader::new(server.stderr.take().unwrap()).lines();
+    let mut command = serve(&data_dir, &key_file);
+    let mut server = Running(command.stderr(Stdio::piped()).spawn().unwrap());
+    let mut log = BufReader::new(server.0.stderr.take().unwrap()).lines();
     let started = log.find(|line| line.as_ref().unwrap().contains("gosentra started"));
     let started: Value = serde_json::from_str(&started.unwrap().unwrap()).unwrap();
     let connect = |service: &str| {
@@ -274,10 +297,10 @@ async fn serve_saves_the_counters_of_agents_when_it_stops() {
     let mut api_client = connect("spike_api");
     api_client.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
 
-    let kill = format!("kill {}", server.id());
+    let kill = format!("kill {}", server.0.id());
     let killed = Command::new("sh").args(["-c", &kill]).status().unwrap();
     assert!(killed.success());
-    assert!(server.wait().unwrap().success());
+    assert!(server.wait_at_most(Duration::from_secs(10)).success());
     let agents = store.load_agents(&seal("a1")).await.unwrap();
     assert_eq!(agents[0].rx_seq, 30_042);
 }

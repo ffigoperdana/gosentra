@@ -126,6 +126,11 @@ impl AgentDirectory {
         Ok(true)
     }
 
+    /// Drops the request for a counter reset. Returns `false` if there is none.
+    pub(crate) async fn withdraw_counter_reset(&self, agent: &Agent) -> Result<bool, StoreError> {
+        self.store.take_counter_reset(&agent.id).await
+    }
+
     /// Reserves a global counter for messages to `agent`.
     pub(crate) async fn reserve_tx_global(&self, agent: &Agent) -> Result<u32, StoreError> {
         let now = OffsetDateTime::now_utc();

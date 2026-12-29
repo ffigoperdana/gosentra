@@ -689,6 +689,67 @@ async fn far_rolled_back_counter_needs_a_reset() {
     server.assert_refused().await;
 }
 
+/// Otherwise the next replay, however old, would use it.
+#[tokio::test]
+async fn unneeded_counter_reset_is_withdrawn() {
+    let mut server = start().await;
+    let store = server.directory.store.clone();
+    server.counters.set(5, 0);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+
+    assert!(store.request_counter_reset("web01").await.unwrap());
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+    server.counters.set(0, 0);
+    server.assert_refused().await;
+}
+
+/// The store fails while the server asks it for a requested reset.
+#[tokio::test]
+async fn failing_look_for_a_counter_reset_keeps_the_connection() {
+    let server = start().await;
+    server.directory.store.close().await;
+    let mut agent = server.connect().await;
+    // Gets no reply, which would need a counter from the store.
+    agent.send(LOG).await;
+    assert_next_reply_is_pong(&mut agent).await;
+}
+
+/// A replay can look like this as well.
+#[tokio::test]
+async fn small_rollback_does_not_use_up_a_counter_reset() {
+    let mut server = start().await;
+    let store = server.directory.store.clone();
+    server.counters.set(5, 0);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+
+    assert!(store.request_counter_reset("web01").await.unwrap());
+    server.counters.set(4, 0);
+    let agent = server.start_agent().await;
+    server.go_offline(agent).await;
+    server.counters.set(0, 0);
+    server.start_agent().await;
+}
+
+#[tokio::test]
+async fn replay_next_to_a_live_agent_does_not_use_up_a_counter_reset() {
+    let server = start().await;
+    let store = &server.directory.store;
+    let mut agent = server.connect().await;
+    let startup = agent.seal(STARTUP);
+    agent.send_raw_frame(&startup).await;
+    assert_eq!(agent.recv().await.as_deref(), Some(ACK));
+
+    assert!(store.request_counter_reset("web01").await.unwrap());
+    let mut replay = server.connect().await;
+    replay.send_raw_frame(&startup).await;
+    assert_eq!(replay.recv_raw().await, None);
+    assert_next_reply_is_pong(&mut agent).await;
+    assert!(store.take_counter_reset("001").await.unwrap());
+}
+
 #[tokio::test]
 async fn saved_counters_are_checked_after_a_restart() {
     let mut server = start().await;

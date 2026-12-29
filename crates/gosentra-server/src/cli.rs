@@ -50,7 +50,8 @@ pub enum AgentCommand {
     /// Let an agent connect again after it was restored from an old copy.
     ///
     /// The server takes an old message counter for a replayed message, and
-    /// refuses it. After this command it accepts one from the agent, once.
+    /// refuses it. After this command it accepts one from the agent, once. The
+    /// permission ends when the agent connects without needing it.
     ResetCounter(ResetCounterArgs),
 }
 

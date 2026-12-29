@@ -315,6 +315,8 @@ enum SessionError {
         seq: u64,
         /// The highest counter received from the agent.
         peak: u64,
+        /// Whether another connection of the agent was live.
+        is_live: bool,
     },
     #[error("the state database failed")]
     Store(#[from] StoreError),
@@ -327,7 +329,12 @@ impl SessionError {
             Self::Io(_) | Self::Timeout | Self::Closed => {
                 tracing::debug!(%peer, error = ?self, "agent connection ended");
             }
-            Self::Replayed { .. } => tracing::warn!(
+            Self::Replayed { is_live: true, .. } => tracing::warn!(
+                %peer,
+                error = ?self,
+                "closing agent connection: an old message while the agent is connected"
+            ),
+            Self::Replayed { is_live: false, .. } => tracing::warn!(
                 %peer,
                 error = ?self,
                 "closing agent connection: a replayed message, or the agent was restored from \
@@ -373,7 +380,7 @@ impl Service {
             Some(Err(_)) => return Err(SessionError::Timeout),
             None => None,
         };
-        let Some(Message { agent, payload, .. }) = first else {
+        let Some((Message { agent, payload, .. }, counter)) = first else {
             return Ok(());
         };
         let agent_id = &*agent.id;
@@ -400,7 +407,15 @@ impl Service {
         let writer = tokio::spawn(writer);
         // A guard, so that the writer also stops if handling a message panics.
         let close_on_exit = session.close.clone().drop_guard();
-        let messages = self.handle_messages(&mut frames, &session, &agent, payload);
+        let messages = async {
+            // Not before the session is registered, because until then a replay
+            // of its first message could still displace it.
+            if counter == First::Accepted {
+                self.withdraw_counter_reset(&agent).await;
+            }
+            self.handle_messages(&mut frames, &session, &agent, payload)
+                .await
+        };
         let messages = session.close.run_until_cancelled(messages);
         let result = shutdown.run_until_cancelled(messages).await.flatten();
 
@@ -414,18 +429,19 @@ impl Service {
         result.unwrap_or(Ok(()))
     }
 
-    /// Waits for the first valid message, answering pings meanwhile. Returns
-    /// `None` if the peer closes the connection.
+    /// Waits for the first valid message, answering pings meanwhile. Returns it
+    /// with what became of its counter, or `None` if the peer closes the
+    /// connection.
     async fn first_message(
         &self,
         frames: &mut FrameReader,
         writer: &mut OwnedWriteHalf,
-    ) -> Result<Option<Message>, SessionError> {
+    ) -> Result<Option<(Message, First)>, SessionError> {
         while let Some(frame) = frames.next().await? {
             if frame != PING {
                 let message = self.open(&frame, None).await?;
-                self.accept_first(&message).await?;
-                return Ok(Some(message));
+                let counter = self.accept_first(&message).await?;
+                return Ok(Some((message, counter)));
             }
             let mut pong = BytesMut::new();
             write_frame(PONG, &mut pong)?;
@@ -459,9 +475,10 @@ impl Service {
         Ok(())
     }
 
-    /// Checks the counter of the first message of a connection. A refused one
-    /// is still accepted if an operator has asked for a reset.
-    async fn accept_first(&self, message: &Message) -> Result<(), SessionError> {
+    /// Checks the counter of the first message of a connection. One that would
+    /// be refused restarts the counter if an operator has asked for a reset, but
+    /// not next to a live agent, where it is most likely a replay.
+    async fn accept_first(&self, message: &Message) -> Result<First, SessionError> {
         let Message { agent, seq, .. } = message;
         let is_live = self.registry.is_live(&agent.id);
         let (first, peak) = {
@@ -469,23 +486,49 @@ impl Service {
             (window.accept_first(*seq, is_live), window.peak())
         };
         match first {
-            First::Accepted => Ok(()),
-            First::RolledBack => {
-                tracing::warn!(agent_name = ?agent.name, seq, peak, "message counter went back while the agent was offline");
-                Ok(())
-            }
-            First::Refused if self.agents.reset_counter(agent, *seq).await? => {
-                tracing::warn!(agent_name = ?agent.name, seq, peak, "message counter restarted, as requested");
-                Ok(())
+            First::Accepted => {}
+            First::RolledBack => tracing::warn!(
+                agent_name = ?agent.name,
+                seq,
+                peak,
+                "message counter went back while the agent was offline"
+            ),
+            First::Refused if !is_live && self.agents.reset_counter(agent, *seq).await? => {
+                tracing::warn!(
+                    agent_name = ?agent.name,
+                    seq,
+                    peak,
+                    "message counter restarted, as requested"
+                );
+                return Ok(First::RolledBack);
             }
             First::Refused => {
                 count_replayed();
-                Err(SessionError::Replayed {
+                return Err(SessionError::Replayed {
                     agent_name: agent.name.clone(),
                     seq: *seq,
                     peak,
-                })
+                    is_live,
+                });
             }
+        }
+        Ok(first)
+    }
+
+    /// Drops a requested counter reset that `agent` turned out not to need. It
+    /// would otherwise wait for the next refused message, such as an old replay.
+    async fn withdraw_counter_reset(&self, agent: &Agent) {
+        match self.agents.withdraw_counter_reset(agent).await {
+            Ok(true) => tracing::warn!(
+                agent_name = ?agent.name,
+                "the requested counter reset was not needed and is withdrawn"
+            ),
+            Ok(false) => {}
+            Err(err) => tracing::error!(
+                agent_name = ?agent.name,
+                error = ?err,
+                "looking for a requested counter reset failed"
+            ),
         }
     }
 
