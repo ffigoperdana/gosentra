@@ -21,6 +21,10 @@ const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
 /// Origin name of the active response messages.
 const ORIGIN: &str = "gosentra";
+/// Component names counted per agent, and the longest one accepted. The names
+/// come from the agent, so both are limited.
+const MAX_COMPONENTS: usize = 32;
+pub const MAX_COMPONENT_LEN: usize = 64;
 
 /// What the API knows about the agents, filled from [`SpikeState::apply`].
 #[derive(Clone)]
@@ -101,7 +105,13 @@ impl SpikeState {
                 component,
             } => {
                 let agent = observed.agents.entry(agent_id).or_default();
-                *agent.state_rows.entry(component).or_default() += 1;
+                if let Some(rows) = agent.state_rows.get_mut(&component) {
+                    *rows += 1;
+                } else if agent.state_rows.len() < MAX_COMPONENTS
+                    && component.len() <= MAX_COMPONENT_LEN
+                {
+                    agent.state_rows.insert(component, 1);
+                }
             }
         }
     }
@@ -440,6 +450,36 @@ mod tests {
         let stored = &fixture.state.lock().events;
         assert_eq!(stored.len(), 1000);
         assert_eq!(stored[0].message, b"line 500");
+    }
+
+    #[tokio::test]
+    async fn state_rows_are_bounded() {
+        let fixture = Fixture::new().await;
+        fixture.keys.enroll("web01").unwrap();
+        let state_row = |component: String| {
+            fixture.state.apply(IngestEvent::RsyncState {
+                agent_id: "001".to_owned(),
+                component,
+            });
+        };
+
+        let too_long = "a".repeat(65);
+        let longest = "b".repeat(64);
+        state_row(too_long.clone());
+        state_row(longest.clone());
+        for n in 1..32 {
+            state_row(format!("component_{n}"));
+        }
+        state_row("one_too_many".to_owned());
+        state_row("component_1".to_owned());
+
+        let agents = fixture.get_json("/spike/agents").await;
+        let rows = agents[0]["state_rows"].as_object().unwrap();
+        assert_eq!(rows.len(), 32);
+        assert_eq!(rows.get(&too_long), None);
+        assert_eq!(rows[&longest], 1);
+        assert_eq!(rows.get("one_too_many"), None);
+        assert_eq!(rows["component_1"], 2);
     }
 
     #[tokio::test]

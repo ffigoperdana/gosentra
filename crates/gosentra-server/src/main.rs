@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 
-use crate::spike::{SpikeState, router};
+use crate::spike::{MAX_COMPONENT_LEN, SpikeState, router};
 
 /// Events that may wait to be processed.
 const EVENT_BUFFER: usize = 20_000;
@@ -261,7 +261,12 @@ fn log_event(event: &IngestEvent) {
             agent_id,
             component,
         } => {
-            tracing::info!(kind = "rsync_state", ?agent_id, ?component, "event");
+            if component.len() <= MAX_COMPONENT_LEN {
+                tracing::info!(kind = "rsync_state", ?agent_id, ?component, "event");
+            } else {
+                let component_len = component.len();
+                tracing::info!(kind = "rsync_state", ?agent_id, component_len, "event");
+            }
         }
     }
 }
