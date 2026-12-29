@@ -43,7 +43,10 @@ impl Store {
             return Err(StoreError::InvalidAgentName);
         }
         let token = Alphanumeric.sample_string(&mut rand::rng(), TOKEN_LEN);
-        let expires_at = now + ttl;
+        let expires_at = time::Duration::try_from(ttl)
+            .ok()
+            .and_then(|ttl| now.checked_add(ttl))
+            .ok_or(StoreError::InvalidTokenLifetime)?;
         sqlx::query(
             "INSERT INTO enrollment_tokens (token_hash, agent_name, created_at, expires_at) \
              VALUES (?, ?, ?, ?)",
@@ -66,6 +69,8 @@ pub(crate) fn hash_token(token: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::StoreError;
     use crate::testutil::{NOW, TTL, store};
 
@@ -88,6 +93,18 @@ mod tests {
             store.create_token(Some("bad name"), TTL, NOW).await,
             Err(StoreError::InvalidAgentName)
         ));
+    }
+
+    #[tokio::test]
+    async fn token_lifetime_out_of_range_is_refused() {
+        let (_dir, _path, store) = store().await;
+        let ten_thousand_years = Duration::from_secs(10_000 * 366 * 24 * 3600);
+        for ttl in [ten_thousand_years, Duration::MAX] {
+            assert!(matches!(
+                store.create_token(None, ttl, NOW).await,
+                Err(StoreError::InvalidTokenLifetime)
+            ));
+        }
     }
 
     #[tokio::test]

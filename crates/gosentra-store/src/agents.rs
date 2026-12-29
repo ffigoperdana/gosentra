@@ -104,11 +104,14 @@ impl Store {
                 .await?;
         rows.into_iter()
             .map(|(id, name, sealed_key, rx_seq)| {
+                let corrupt = |problem| {
+                    StoreError::Corrupt(format!("agent {} {name:?}: {problem}", agent_id(id)))
+                };
                 let raw_key = seal
                     .open_agent_key(&name, &sealed_key)
-                    .ok_or(StoreError::Corrupt("an agent key cannot be opened"))?;
-                let rx_seq = u64::try_from(rx_seq)
-                    .map_err(|_| StoreError::Corrupt("an agent has a negative counter"))?;
+                    .ok_or_else(|| corrupt("its key cannot be opened"))?;
+                let rx_seq =
+                    u64::try_from(rx_seq).map_err(|_| corrupt("its counter is negative"))?;
                 Ok(StoredAgent {
                     key: agent_key(id, name, raw_key),
                     rx_seq,
@@ -118,9 +121,14 @@ impl Store {
     }
 }
 
+/// The form in which agents know their id.
+fn agent_id(id: i64) -> String {
+    format!("{id:03}")
+}
+
 fn agent_key(id: i64, name: String, raw_key: String) -> AgentKey {
     AgentKey {
-        id: format!("{id:03}"),
+        id: agent_id(id),
         name,
         // Agents behind NAT share an address, so keys are never bound to one.
         ip: "any".to_owned(),
@@ -343,6 +351,26 @@ mod tests {
             store.load_agents(&seal()).await,
             Err(StoreError::Corrupt(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn damaged_agent_is_named_in_the_error() {
+        for damage in ["sealed_key = x'00'", "rx_seq = -1"] {
+            let (_dir, _path, store) = store().await;
+            for name in ["web01", "web02"] {
+                let text = token(&store, None).await;
+                store.enroll(&seal(), Some(&text), name, NOW).await.unwrap();
+            }
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE agents SET {damage} WHERE id = 2"
+            )))
+            .execute(&store.writer)
+            .await
+            .unwrap();
+
+            let err = store.load_agents(&seal()).await.unwrap_err().to_string();
+            assert!(err.contains(r#"agent 002 "web02""#), "{damage}: {err}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

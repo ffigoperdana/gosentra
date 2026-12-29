@@ -1,7 +1,9 @@
 //! Opening and closing the database file.
 
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -85,8 +87,9 @@ async fn connect_writer(options: SqliteConnectOptions) -> Result<SqlitePool, sql
     }
 }
 
-/// Creates `path` with mode 0600 unless it exists. SQLite would create it
-/// readable for others; its -wal and -shm files copy the mode of this file.
+/// Creates `path` with mode 0600, or gives an existing file that mode. SQLite
+/// would create it readable for others; its -wal and -shm files copy the mode
+/// of this file.
 ///
 /// Never opens an existing file: closing it again would drop the locks that
 /// SQLite holds on it in this process.
@@ -94,10 +97,17 @@ fn create_private(path: &Path) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.mode(0o600);
     match options.open(path) {
-        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => Err(err),
-        _ => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            // Only the owner may change the mode, so a correct one is left alone.
+            #[cfg(unix)]
+            if fs::metadata(path)?.permissions().mode() & 0o777 != 0o600 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        }
+        result => result.map(drop),
     }
 }
 
@@ -115,8 +125,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn database_file_is_private() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (_dir, path, store) = store().await;
         // A write, so that the -wal and -shm files exist as well.
         token(&store, None).await;
@@ -124,9 +132,37 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let mut file = path.clone().into_os_string();
             file.push(suffix);
-            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            let mode = fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{file:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existing_database_file_becomes_private() {
+        let (_dir, path, store) = store().await;
+        store.close().await;
+        // As after restoring a backup.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        Store::open(&path).await.unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn commits_survive_a_power_failure() {
+        let (_dir, _path, store) = store().await;
+        let journal_mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&store.writer)
+            .await
+            .unwrap();
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&store.writer)
+            .await
+            .unwrap();
+        // 2 is FULL; with NORMAL, WAL mode may lose the last commits.
+        assert_eq!((journal_mode.as_str(), synchronous), ("wal", 2));
     }
 
     #[tokio::test]

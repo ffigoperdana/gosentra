@@ -17,6 +17,8 @@ pub enum StoreError {
     WrongMasterKey,
     #[error("invalid agent name")]
     InvalidAgentName,
+    #[error("the token lifetime is out of range")]
+    InvalidTokenLifetime,
     #[error("corrupt database: {0}")]
-    Corrupt(&'static str),
+    Corrupt(String),
 }
