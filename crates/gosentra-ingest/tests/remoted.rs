@@ -266,7 +266,7 @@ async fn frame_split_across_writes() {
     let server = start().await;
     let mut agent = server.connect().await;
     let mut frame = BytesMut::new();
-    write_frame(&agent.seal(STARTUP), &mut frame);
+    write_frame(&agent.seal(STARTUP), &mut frame).unwrap();
 
     // The first cut is inside the length prefix.
     for part in [&frame[..2], &frame[2..40], &frame[40..]] {
@@ -767,7 +767,7 @@ async fn agent_that_never_reads_does_not_delay_shutdown() {
     let mut agent = server.start_agent().await;
     let mut pings = BytesMut::new();
     for _ in 0..10_000 {
-        write_frame(b"#ping", &mut pings);
+        write_frame(b"#ping", &mut pings).unwrap();
     }
     // Stalls once the pongs fill the socket and the writer queue, because the
     // server then stops reading.

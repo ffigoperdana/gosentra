@@ -7,6 +7,7 @@ pub mod error;
 pub mod event;
 pub mod frame;
 pub mod keys;
+pub mod replay;
 pub mod rsync;
 pub mod secure;
 

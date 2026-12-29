@@ -115,6 +115,10 @@ pub fn encode(
         return Err(ProtoError::TooLarge);
     }
     let (global, local) = counter;
+    // The header gives the local counter 4 digits.
+    if local > 9999 {
+        return Err(ProtoError::Malformed("local counter above 9999"));
+    }
     let mut record = format!("{rand:05}{global:010}:{local:04}:").into_bytes();
     record.extend_from_slice(payload);
 
@@ -194,6 +198,8 @@ fn md5_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
 
     use super::*;
     use crate::keys::AgentKey;
@@ -303,6 +309,63 @@ ea4f1bc97fb4d0fafd94c244c132836b716e3b158a6cf4e8d0c32b8c7954160c093d1a6314fe9c48
             encode(&vec![b'a'; MAX_PAYLOAD + 1], &key(), (1, 1), 1),
             Err(ProtoError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn encode_rejects_local_above_9999() {
+        assert!(encode(b"a", &key(), (1, 9999), 1).is_ok());
+        assert!(matches!(
+            encode(b"a", &key(), (1, 10_000), 1),
+            Err(ProtoError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn largest_incompressible_payload_fits_max_msg() {
+        let mut payload = vec![0; MAX_PAYLOAD];
+        StdRng::seed_from_u64(1).fill_bytes(&mut payload);
+        let message = encode(&payload, &key(), (u32::MAX, 9999), u16::MAX).unwrap();
+        // The longest id prefix has 8 digits.
+        assert!("!12345678!".len() + message.len() <= MAX_MSG);
+        assert_eq!(decode(&message, &key()).unwrap().payload, payload);
+    }
+
+    /// Seals `checksum || record` the way `encode` does, without its checks.
+    fn sealed(checksum: &str, record: &[u8]) -> Vec<u8> {
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(checksum.as_bytes()).unwrap();
+        zlib.write_all(record).unwrap();
+        seal(&zlib.finish().unwrap(), &key())
+    }
+
+    #[test]
+    fn checksum_mismatch_is_reported() {
+        let record = b"000010000000001:0001:hello";
+        assert!(decode(&sealed(&md5_hex(record), record), &key()).is_ok());
+        assert!(matches!(
+            decode(&sealed(&md5_hex(b"other"), record), &key()),
+            Err(ProtoError::ChecksumMismatch)
+        ));
+    }
+
+    #[test]
+    fn malformed_header_is_reported() {
+        for record in [
+            &b""[..],
+            b"00001",
+            b"000010000000001-0001:hello",
+            b"000010000000001:0001",
+            b"00001000000000x:0001:hello",
+            b"+00010000000001:0001:hello",
+        ] {
+            assert!(
+                matches!(
+                    decode(&sealed(&md5_hex(record), record), &key()),
+                    Err(ProtoError::Malformed(_))
+                ),
+                "{record:?}"
+            );
+        }
     }
 
     proptest! {

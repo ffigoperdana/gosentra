@@ -46,7 +46,11 @@ pub fn parse_control(payload: &[u8]) -> Option<AgentControl> {
     if strip_command(&text, "agent shutdown").is_some() {
         return Some(AgentControl::Shutdown);
     }
-    if let Some(rest) = text.strip_prefix("req ") {
+    // A bare `req` is still not a keepalive, which would be acknowledged.
+    if let Some(rest) = text
+        .strip_prefix("req ")
+        .or_else(|| (text == "req").then_some(""))
+    {
         let (counter, body) = rest.split_once(' ').unwrap_or((rest, ""));
         return Some(AgentControl::RequestResponse {
             counter: counter.to_owned(),
@@ -166,6 +170,42 @@ mod tests {
         assert!(matches!(parse_control(b"#!-req 1a2b ok done"),
             Some(AgentControl::RequestResponse { counter, body }) if counter == "1a2b" && body == "ok done"));
         assert!(parse_control(b"1:/var/log/x:hi").is_none());
+    }
+    #[test]
+    fn control_edge_cases() {
+        let keepalive = |uname: &str| {
+            Some(AgentControl::Keepalive(Keepalive {
+                uname: uname.to_owned(),
+                agent_version: None,
+                config_md5: None,
+                merged_sum: None,
+                agent_ip: None,
+            }))
+        };
+        assert_eq!(parse_control(b"#!-"), keepalive(""));
+        assert_eq!(
+            parse_control(b"#!-agent startupX"),
+            keepalive("agent startupX")
+        );
+        for empty_request in [&b"#!-req"[..], b"#!-req "] {
+            assert_eq!(
+                parse_control(empty_request),
+                Some(AgentControl::RequestResponse {
+                    counter: String::new(),
+                    body: String::new(),
+                })
+            );
+        }
+        assert_eq!(
+            parse_control(b"#!-Linux |h - Wazuh v4.14.12 / ab73af41699f13fdd81903b5f23d8d00"),
+            Some(AgentControl::Keepalive(Keepalive {
+                uname: "Linux |h - Wazuh v4.14.12".to_owned(),
+                agent_version: Some("v4.14.12".to_owned()),
+                config_md5: Some("ab73af41699f13fdd81903b5f23d8d00".to_owned()),
+                merged_sum: None,
+                agent_ip: None,
+            }))
+        );
     }
     #[test]
     fn formats_dbsync_reply() {

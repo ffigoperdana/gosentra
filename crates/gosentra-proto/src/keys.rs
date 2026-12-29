@@ -104,7 +104,7 @@ pub fn validate_agent_name(name: &str) -> Result<(), ProtoError> {
 }
 
 /// Generates a new raw agent key: 64 lowercase hex characters.
-pub fn generate_raw_key(rng: &mut impl rand::Rng) -> String {
+pub fn generate_raw_key(rng: &mut impl rand::CryptoRng) -> String {
     let mut bytes = [0; 32];
     rng.fill_bytes(&mut bytes);
     hex::encode(bytes)

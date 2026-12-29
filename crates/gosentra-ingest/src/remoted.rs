@@ -394,7 +394,7 @@ impl Service {
                 return self.open(&frame, None).await.map(Some);
             }
             let mut pong = BytesMut::new();
-            write_frame(PONG, &mut pong);
+            write_frame(PONG, &mut pong)?;
             writer.write_all(&pong).await?;
         }
         Ok(None)
@@ -663,8 +663,14 @@ async fn run_writer(
 ) {
     let _close_on_exit = close.clone().drop_guard();
     let written = close.run_until_cancelled(write_messages(stream, queue, &agent.key));
-    if let Some(Err(err)) = written.await {
-        tracing::debug!(error = ?err, "writing to agent failed");
+    match written.await {
+        Some(Err(SessionError::Io(err))) => {
+            tracing::debug!(error = ?err, "writing to agent failed");
+        }
+        Some(Err(err)) => {
+            tracing::warn!(agent_id = ?agent.id, error = ?err, "closing agent connection");
+        }
+        Some(Ok(())) | None => {}
     }
 }
 
@@ -672,7 +678,7 @@ async fn write_messages(
     mut stream: OwnedWriteHalf,
     mut queue: mpsc::Receiver<Outbound>,
     key: &DerivedKey,
-) -> io::Result<()> {
+) -> Result<(), SessionError> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let mut counters = Counters {
         global: now.map_or(0, |now| now.as_secs() as u32),
@@ -682,16 +688,11 @@ async fn write_messages(
     while let Some(item) = queue.recv().await {
         out.clear();
         match item {
-            Outbound::Pong => write_frame(PONG, &mut out),
+            Outbound::Pong => write_frame(PONG, &mut out)?,
             // Encoded here, so that the counters rise in the order of sending.
             Outbound::Message(payload) => {
-                match encode(&payload, key, counters.next(), rand::random()) {
-                    Ok(msg) => write_frame(&msg, &mut out),
-                    Err(err) => {
-                        tracing::warn!(error = ?err, "message to agent dropped");
-                        continue;
-                    }
-                }
+                let msg = encode(&payload, key, counters.next(), rand::random())?;
+                write_frame(&msg, &mut out)?;
             }
         }
         stream.write_all(&out).await?;
@@ -781,6 +782,30 @@ mod tests {
             agent_id: ID.to_owned(),
             peer: peer(port),
         }
+    }
+
+    #[tokio::test]
+    async fn message_that_cannot_be_encoded_closes_the_session() {
+        let (_dir, store, agents) = directory().await;
+        let ttl = Duration::from_secs(3600);
+        let token = store.create_token(None, ttl, time::OffsetDateTime::now_utc());
+        let token = token.await.unwrap().token;
+        let key = agents.enroll(Some(&token), "web01").await.unwrap();
+        let listener = TcpListener::bind(peer(0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (_reader, writer) = listener.accept().await.unwrap().0.into_split();
+        // The sender stays alive, so only the failure can end the writer.
+        let (outbound, queue) = mpsc::channel(1);
+        let oversized = Outbound::Message(vec![b'a'; MAX_PAYLOAD + 1]);
+        assert!(outbound.try_send(oversized).is_ok());
+        let close = CancellationToken::new();
+
+        let agent = agents.get(&key.id).unwrap();
+        let writer = run_writer(writer, queue, agent, close.clone());
+
+        timeout(Duration::from_secs(5), writer).await.unwrap();
+        assert!(close.is_cancelled());
     }
 
     /// Polls by hand to replace a session after it got room in the event

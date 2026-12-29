@@ -98,7 +98,7 @@ impl FakeAgent {
 
     pub async fn send_raw_frame(&mut self, msg: &[u8]) {
         let mut out = BytesMut::new();
-        write_frame(msg, &mut out);
+        write_frame(msg, &mut out).unwrap();
         self.write_bytes(&out).await;
     }
 
