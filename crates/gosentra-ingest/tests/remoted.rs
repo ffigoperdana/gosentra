@@ -657,6 +657,48 @@ async fn session_blocked_on_full_event_channel_can_be_replaced() {
 }
 
 #[tokio::test]
+async fn connection_waiting_to_register_can_be_replaced() {
+    let mut server = start_with(|cfg| cfg.event_buffer = 1).await;
+    let mut first = server.start_agent().await;
+    let mut second = server.connect().await;
+    second.send(STARTUP).await;
+    // The second connection has authenticated, and waits for room for its event.
+    assert_eq!(first.recv().await, None);
+
+    let mut third = server.connect().await;
+    third.send(STARTUP).await;
+    assert_eq!(second.recv().await, None);
+
+    // The second connection never became a session, so it leaves no events.
+    assert_eq!(server.next_event().await, connected(&first));
+    assert_eq!(server.next_event().await, connected(&third));
+    assert_eq!(third.recv().await.as_deref(), Some(ACK));
+    assert_eq!(server.handle.connected(), ["001"]);
+    server.handle.send("001", b"hi".to_vec()).unwrap();
+    assert_eq!(third.recv().await.as_deref(), Some(&b"hi"[..]));
+
+    server.stop().await;
+    assert_eq!(server.next_event().await, disconnected());
+    assert_eq!(server.events.recv().await, None);
+}
+
+#[tokio::test]
+async fn reconnect_storm_leaves_room_for_other_connections() {
+    let mut server = start_with(|cfg| cfg.event_buffer = 1).await;
+    // Its `Connected` fills the channel, so no later connection can register.
+    let _first = server.start_agent().await;
+    // More than the server has connection slots.
+    for _ in 0..300 {
+        let mut agent = server.connect().await;
+        agent.send(STARTUP).await;
+    }
+
+    let mut other = server.connect().await;
+    assert_next_reply_is_pong(&mut other).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn agent_that_never_reads_does_not_delay_shutdown() {
     let mut server = start().await;
     let mut agent = server.start_agent().await;

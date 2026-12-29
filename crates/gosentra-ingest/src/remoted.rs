@@ -172,7 +172,9 @@ impl Remoted {
         }
         // Each connection holds one permit until its task is done.
         let _ = limit.acquire_many(MAX_CONNECTIONS).await;
-        self.service.registry.lock().clear();
+        let mut sessions = self.service.registry.lock();
+        debug_assert!(sessions.waiting.is_empty(), "stale waiting connection");
+        sessions.current.clear();
     }
 }
 
@@ -191,6 +193,7 @@ impl RemotedHandle {
         }
         let sessions = self.registry.lock();
         let session = sessions
+            .current
             .get(agent_id)
             // A closing session no longer writes what is queued.
             .filter(|session| !session.close.is_cancelled())
@@ -209,18 +212,28 @@ impl RemotedHandle {
 
     /// The ids of all connected agents, sorted as text.
     pub fn connected(&self) -> Vec<String> {
-        self.registry.lock().keys().cloned().collect()
+        self.registry.lock().current.keys().cloned().collect()
     }
 }
 
-/// The current session of each agent id.
 #[derive(Default)]
-struct Registry(Mutex<BTreeMap<String, Session>>);
+struct Registry(Mutex<Sessions>);
+
+/// Sessions by agent id.
+#[derive(Default)]
+struct Sessions {
+    /// The registered ones, reported as `Connected`.
+    current: BTreeMap<String, Session>,
+    /// The newest one per agent that waits for room to report `Connected`.
+    /// [`Service::register`] adds and removes it.
+    waiting: BTreeMap<String, Session>,
+}
 
 impl Registry {
     /// Never hold the guard across an await.
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Session>> {
-        // Every change is a single map operation, so a poisoned lock is still consistent.
+    fn lock(&self) -> MutexGuard<'_, Sessions> {
+        // Nothing can panic halfway through a change, so a poisoned lock is
+        // still consistent.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -230,11 +243,15 @@ struct Session {
     outbound: mpsc::Sender<Outbound>,
     /// Ends the session, whatever it is waiting for.
     close: CancellationToken,
-    /// Set when a newer connection takes over this session's registry entry.
+    /// Set when a newer connection of the same agent takes over.
     superseded: CancellationToken,
 }
 
 impl Session {
+    fn is(&self, other: &Session) -> bool {
+        self.outbound.same_channel(&other.outbound)
+    }
+
     fn supersede(&self) {
         // In this order: once closed, the session looks at `superseded`.
         self.superseded.cancel();
@@ -429,25 +446,45 @@ impl Service {
         })
     }
 
-    /// Makes `session` the agent's current one, closing the session it
-    /// replaces. Returns `false` if the server is stopping.
+    /// Makes `session` the agent's current one, closing any older one. Returns
+    /// `false` if a newer connection takes over first or the server is stopping.
     ///
     /// Here and in [`Service::unregister`], room in the event channel is
     /// reserved first. The registry change and the event are then one step
     /// under the registry lock, so events arrive in the order of the changes.
     async fn register(&self, agent_id: &str, session: &Session, peer: SocketAddr) -> bool {
-        // Closes right away; its registry entry is overwritten below.
-        if let Some(old) = self.registry.lock().get(agent_id) {
-            old.supersede();
+        {
+            // Older connections close right away, however long the wait below
+            // takes. The entry of a current one is overwritten afterwards.
+            let mut sessions = self.registry.lock();
+            if let Some(current) = sessions.current.get(agent_id) {
+                current.supersede();
+            }
+            let older = sessions
+                .waiting
+                .insert(agent_id.to_owned(), session.clone());
+            if let Some(older) = older {
+                older.supersede();
+            }
         }
         let room = session.close.run_until_cancelled(self.events.reserve());
-        let Some(Ok(room)) = room.await else {
+        let room = room.await;
+
+        let mut sessions = self.registry.lock();
+        let is_newest = sessions
+            .waiting
+            .get(agent_id)
+            .is_some_and(|waiting| waiting.is(session));
+        if !is_newest {
+            return false;
+        }
+        sessions.waiting.remove(agent_id);
+        let Some(Ok(room)) = room else {
             return false;
         };
-        let mut sessions = self.registry.lock();
-        if let Some(old) = sessions.insert(agent_id.to_owned(), session.clone()) {
-            old.supersede();
-        }
+        sessions
+            .current
+            .insert(agent_id.to_owned(), session.clone());
         room.send(IngestEvent::Connected {
             agent_id: agent_id.to_owned(),
             peer,
@@ -467,10 +504,11 @@ impl Service {
         };
         let mut sessions = self.registry.lock();
         let is_current = sessions
+            .current
             .get(agent_id)
-            .is_some_and(|current| current.outbound.same_channel(&session.outbound));
+            .is_some_and(|current| current.is(session));
         if is_current {
-            sessions.remove(agent_id);
+            sessions.current.remove(agent_id);
             if let Some(room) = room {
                 room.send(IngestEvent::Disconnected {
                     agent_id: agent_id.to_owned(),
@@ -682,5 +720,58 @@ impl FrameDump {
         if let Err(err) = written {
             tracing::warn!(?agent_id, number, error = ?err, "dumping a message failed");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    use super::*;
+
+    fn session() -> Session {
+        Session {
+            outbound: mpsc::channel(1).0,
+            close: CancellationToken::new(),
+            superseded: CancellationToken::new(),
+        }
+    }
+
+    /// Polls by hand to replace a session after it got room in the event
+    /// channel, but before it could use that room.
+    #[test]
+    fn replaced_waiting_session_emits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (events, mut receiver) = mpsc::channel(1);
+        let service = Service {
+            keys: Arc::new(KeyStore::open(dir.path().join("client.keys")).unwrap()),
+            registry: Arc::default(),
+            events,
+            probe_rsync_no_data: false,
+            dump: None,
+        };
+        let peer = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let connected = |port| IngestEvent::Connected {
+            agent_id: "001".to_owned(),
+            peer: peer(port),
+        };
+        let (first, second, third) = (session(), session(), session());
+        let mut first = pin!(service.register("001", &first, peer(1)));
+        let mut second = pin!(service.register("001", &second, peer(2)));
+        let mut third = pin!(service.register("001", &third, peer(3)));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert_eq!(first.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Pending);
+        // Gives the room to the second session, which has queued for it.
+        assert_eq!(receiver.try_recv(), Ok(connected(1)));
+        assert_eq!(third.as_mut().poll(&mut cx), Poll::Pending);
+
+        assert_eq!(second.as_mut().poll(&mut cx), Poll::Ready(false));
+        assert_eq!(third.as_mut().poll(&mut cx), Poll::Ready(true));
+        assert_eq!(receiver.try_recv(), Ok(connected(3)));
+        assert!(receiver.try_recv().is_err());
+        assert!(service.registry.lock().waiting.is_empty());
     }
 }
