@@ -400,7 +400,9 @@ impl Service {
             }
         };
         let agent = &session.agent;
-        tracing::info!(%peer, agent_id = ?agent.id, "agent connected");
+        if let Some(suppressed) = agent.logs.connected.allow() {
+            tracing::info!(%peer, agent_id = ?agent.id, suppressed, "agent connected");
+        }
         let writer = run_writer(writer, queued, self.agents.clone(), session.clone());
         let writer = tokio::spawn(writer);
         // Not before the session is registered, because until then a replay of
@@ -418,7 +420,9 @@ impl Service {
         // The connection is closed before its successor goes on.
         drop(frames);
         drop(guard);
-        tracing::info!(%peer, agent_id = ?agent.id, "agent session ended");
+        if let Some(suppressed) = agent.logs.session_ended.allow() {
+            tracing::info!(%peer, agent_id = ?agent.id, suppressed, "agent session ended");
+        }
         result
     }
 
@@ -462,11 +466,14 @@ impl Service {
                 "message counter restarted, as requested"
             );
             counter = First::RolledBack;
-        } else if counter == First::RolledBack {
+        } else if counter == First::RolledBack
+            && let Some(suppressed) = agent.logs.rolled_back.allow()
+        {
             tracing::warn!(
                 agent_name = ?agent.name,
                 seq,
                 peak,
+                suppressed,
                 "message counter went back while the agent was offline"
             );
         }
@@ -572,7 +579,7 @@ impl Service {
                 let message = self.open(&frame, Some(agent)).await?;
                 if !agent.window().accept(message.seq) {
                     count_refused_message("replayed");
-                    if let Some(suppressed) = self.logs.refused_counter.allow() {
+                    if let Some(suppressed) = agent.logs.skipped_replay.allow() {
                         let seq = message.seq;
                         let agent_id = &agent.id;
                         tracing::warn!(?agent_id, seq, suppressed, "replayed message skipped");

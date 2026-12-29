@@ -79,18 +79,26 @@ impl Drop for Slot {
 }
 
 /// Lets a caller log at most `burst` times in each period of `per`.
+#[derive(Debug)]
 pub(crate) struct LogLimiter {
     burst: u32,
     per: Duration,
     window: Mutex<Window>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Window {
     /// `None` until the first call.
     start: Option<Instant>,
     used: u32,
     suppressed: u64,
+}
+
+/// With the limit that all log lines here have.
+impl Default for LogLimiter {
+    fn default() -> LogLimiter {
+        LogLimiter::new(LOG_BURST, LOG_PERIOD)
+    }
 }
 
 impl LogLimiter {
@@ -123,6 +131,7 @@ impl LogLimiter {
 
 /// The warnings that a peer can cause as often as it likes, each kind limited on
 /// its own.
+#[derive(Default)]
 pub(crate) struct LogLimits {
     pub(crate) bad_connection: LogLimiter,
     pub(crate) bad_message: LogLimiter,
@@ -130,16 +139,15 @@ pub(crate) struct LogLimits {
     pub(crate) refused_counter: LogLimiter,
 }
 
-impl Default for LogLimits {
-    fn default() -> LogLimits {
-        let limiter = || LogLimiter::new(LOG_BURST, LOG_PERIOD);
-        LogLimits {
-            bad_connection: limiter(),
-            bad_message: limiter(),
-            refused_enrollment: limiter(),
-            refused_counter: limiter(),
-        }
-    }
+/// The lines about one agent that it, or whoever replays what it has sent, can
+/// cause as often as it likes. Each agent has its own, so that a noisy one does
+/// not hide the others.
+#[derive(Debug, Default)]
+pub(crate) struct AgentLogs {
+    pub(crate) connected: LogLimiter,
+    pub(crate) session_ended: LogLimiter,
+    pub(crate) rolled_back: LogLimiter,
+    pub(crate) skipped_replay: LogLimiter,
 }
 
 /// Reports a connection that got no slot. The caller closes it.
@@ -155,6 +163,7 @@ pub(crate) fn refuse_connection(listener: &'static str, peer: SocketAddr, log: &
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
 #[cfg(test)]
 mod tests {
     use std::net::Ipv6Addr;

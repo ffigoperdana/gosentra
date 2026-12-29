@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::limits::AgentLogs;
 use crate::queue::AgentShare;
 
 /// An enrolled agent.
@@ -26,6 +27,7 @@ pub struct Agent {
     /// When the newest message came in, over all connections.
     last_seen_at: std::sync::Mutex<Option<OffsetDateTime>>,
     pub(crate) queue_share: AgentShare,
+    pub(crate) logs: AgentLogs,
 }
 
 impl Agent {
@@ -39,6 +41,7 @@ impl Agent {
             window: std::sync::Mutex::new(ReplayWindow::starting_at(rx_seq)),
             last_seen_at: std::sync::Mutex::default(),
             queue_share: AgentShare::default(),
+            logs: AgentLogs::default(),
         }
     }
 

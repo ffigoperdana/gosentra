@@ -1622,6 +1622,80 @@ async fn warnings_of_each_kind_are_limited_to_10_a_minute() {
     let bad = warnings("closing agent connection") + warnings("event skipped");
     assert_eq!(bad, 10, "{log}");
 }
+
+/// Anybody who has recorded one message of an agent can send it again and again
+/// while the agent is offline.
+#[tokio::test]
+async fn lines_about_one_offline_agent_are_limited() {
+    let (log, _guard) = capture_log();
+    let server = start().await;
+    let mut agent = server.connect().await;
+    let startup = agent.seal(STARTUP);
+    agent.send_raw_frame(&startup).await;
+    assert_eq!(agent.recv().await.as_deref(), Some(ACK));
+    server.go_offline(agent).await;
+    for _ in 0..15 {
+        let mut replayer = server.connect().await;
+        replayer.send_raw_frame(&startup).await;
+        assert_eq!(replayer.recv().await.as_deref(), Some(ACK));
+        server.go_offline(replayer).await;
+    }
+    // Another agent is not silenced by that.
+    let mut other = server.connect_as_new("web02").await;
+    other.send(STARTUP).await;
+    assert_eq!(other.recv().await.as_deref(), Some(ACK));
+    server.go_offline(other).await;
+
+    let log = log();
+    let lines = |what: &str, id: &str| {
+        let id = format!("agent_id=\"{id}\"");
+        let name = format!("agent_name=\"{id}\"");
+        let found = log.lines().filter(|line| line.contains(what));
+        found
+            .filter(|line| line.contains(&id) || line.contains(&name))
+            .inspect(|line| assert!(line.contains("suppressed=0"), "{line}"))
+            .count()
+    };
+    assert_eq!(
+        log.matches("message counter went back").count(),
+        10,
+        "{log}"
+    );
+    assert_eq!(lines("agent connected", "001"), 10, "{log}");
+    assert_eq!(lines("agent session ended", "001"), 10, "{log}");
+    assert_eq!(lines("agent connected", "002"), 1, "{log}");
+    assert_eq!(lines("agent session ended", "002"), 1, "{log}");
+}
+
+/// The warnings about messages skipped in a session are limited per agent, and
+/// apart from those that may ask the operator to act.
+#[tokio::test]
+async fn skipped_replays_do_not_silence_other_warnings() {
+    let (log, _guard) = capture_log();
+    let server = start().await;
+    let mut noisy = server.start_agent().await;
+    let startup = noisy.seal(STARTUP);
+    noisy.send_raw_frame(&startup).await;
+    assert_eq!(noisy.recv().await.as_deref(), Some(ACK));
+    for _ in 0..12 {
+        noisy.send_raw_frame(&startup).await;
+    }
+    assert_next_reply_is_pong(&mut noisy).await;
+
+    let mut other = server.connect_as_new("web02").await;
+    let line = other.seal(STARTUP);
+    other.send_raw_frame(&line).await;
+    other.send_raw_frame(&line).await;
+    assert_eq!(other.recv().await.as_deref(), Some(ACK));
+    assert_next_reply_is_pong(&mut other).await;
+    server.assert_message_refused(&startup).await;
+
+    let log = log();
+    assert_eq!(log.matches("replayed message skipped").count(), 11, "{log}");
+    let refused = "an old message while the agent is connected";
+    assert_eq!(log.matches(refused).count(), 1, "{log}");
+}
+
 #[tokio::test]
 async fn connection_waiting_for_room_can_be_replaced() {
     let mut server = start_with(small_queue).await;

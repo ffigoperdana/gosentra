@@ -307,6 +307,38 @@ async fn refusals_are_logged_10_times_a_minute() {
     assert_eq!(log.matches("enrollment refused").count(), 10, "{log}");
 }
 
+/// A fault of the server's own is no peer's doing, and every one of them shows.
+#[tokio::test]
+async fn failing_enrollments_are_all_logged_as_errors() {
+    // As above.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(Arc::new(File::create(&log).unwrap()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let server = start().await;
+    let token = server.directory.token(None).await;
+    server.directory.store.close().await;
+    for _ in 0..12 {
+        let response = ask(server.addr, &request(&token, "web01")).await;
+        assert_eq!(
+            response,
+            "ERROR: Internal server error. Unable to add agent"
+        );
+    }
+
+    let log = fs::read_to_string(log).unwrap();
+    let errors = log.lines().filter(|line| line.contains("ERROR"));
+    let errors = errors.inspect(|line| assert!(line.contains("name=\"web01\""), "{line}"));
+    assert_eq!(errors.count(), 12, "{log}");
+    assert!(!log.contains("enrollment refused"), "{log}");
+    assert!(!log.contains(&token));
+}
+
 /// The value of the refused connections counter. Reading resets it.
 fn refused_connections(recorder: &DebuggingRecorder) -> u64 {
     let labels = vec![Label::new("listener", "authd")];

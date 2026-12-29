@@ -133,8 +133,11 @@ impl Service {
             }
             Err(err) => {
                 // `err` may quote the peer's bytes, so only its escaped form is logged.
-                if let Some(suppressed) = self.logs.refused_enrollment.allow() {
-                    let name = name.as_deref().map(field::debug);
+                let name = name.as_deref().map(field::debug);
+                if matches!(err, EnrollError::Internal(_)) {
+                    // A fault of the server, which no limit may hide.
+                    tracing::error!(%peer, name, error = ?err, "enrollment failed");
+                } else if let Some(suppressed) = self.logs.refused_enrollment.allow() {
                     tracing::warn!(%peer, name, error = ?err, suppressed, "enrollment refused");
                 }
                 enroll_err(&err)
