@@ -6,7 +6,7 @@ Tanggal: 29 Desember 2026.
 
 **Rekomendasi: lanjut ke fase 1.** Semua kriteria "Selesai kalau" fase 0 lulus. Agent Wazuh 4.14 asli (paket 4.14.12-1) bisa bekerja dengan server Rust buatan sendiri, dan ketiga komponen muat di anggaran memorinya **pada beban ringan**. Angka itu tidak mencakup kasus terburuk: antrean event `gosentra` bisa memakai sekitar 1,3 GB, jauh di atas anggarannya yang 256 MB (butir 2 di [Hal yang harus ditangani](#hal-yang-harus-ditangani-mulai-fase-1)).
 
-Satu catatan: kalau cache file di kernel ikut dihitung (seperti di CT Proxmox), CrowdSec LAPI (layanan pusat CrowdSec yang menyimpan daftar IP untuk diblokir) sempat menyentuh batas 256 MiB-nya. Tidak ada proses yang dimatikan. Pengukuran tambahan menunjukkan LAPI yang masih kosong bisa jalan dengan batas 64 MiB, jadi puncak itu cache yang bisa dibuang. LAPI yang sudah berisi data belum diukur.
+Satu catatan: kalau cache file di kernel ikut dihitung (seperti di CT Proxmox), CrowdSec LAPI (layanan pusat CrowdSec yang menyimpan daftar IP untuk diblokir) sempat menyentuh batas 256 MiB-nya. Tidak ada proses yang dimatikan. Dari satu pembacaan `memory.stat` sesudahnya (16,9 MiB memori proses, 230,7 MiB cache file), puncak itu kemungkinan besar cache yang bisa dibuang; ini kesimpulan tidak langsung, karena pengukuran tambahan tidak mengulang puncak tersebut. Pengukuran tambahan itu menunjukkan LAPI yang masih kosong bisa jalan dengan batas 64 MiB. Start pertama yang dingin dengan batas lebih kecil belum diuji, dan LAPI yang sudah berisi data belum diukur.
 
 Batas keyakinannya: semua diuji di Docker Desktop, dengan **satu** agent, beban ringan, sekitar satu menit per jalan. Laporan ini tidak mengatakan bahwa sistem sanggup melayani 50 agent. Itu diuji di fase 7.
 
@@ -112,7 +112,7 @@ Sampel tertinggi di semua jalan e2e adalah 4,703 MiB, dari satu jalan yang gagal
 | CrowdSec LAPI | 256 MiB | 82,7 MiB | 256,0 MiB |
 | `gosentra` | 256 MiB | 4,7 MiB (semua jalan e2e) | tidak bisa dibaca |
 
-Tentang CrowdSec: `docker stats` tidak memasukkan sebagian besar page cache, sedangkan batas memori CT LXC menghitungnya. CrowdSec menyentuh batas 256 MiB 102 kali tanpa ada proses yang dimatikan; saat diukur, memori milik prosesnya hanya 16,9 MiB dan sisanya cache. Pengukuran tambahan dengan batas 64 sampai 256 MiB, tanpa swap, menunjukkan LAPI kosong tetap jalan tanpa OOM dan prosesnya hanya perlu sekitar 20 MiB. Jadi puncak 256 MiB itu page cache yang bisa dibuang kernel. Ini tidak berlaku untuk LAPI yang sudah berisi bouncer, alert, atau decision: itu belum diukur.
+Tentang CrowdSec: `docker stats` tidak memasukkan sebagian besar page cache, sedangkan batas memori CT LXC menghitungnya. CrowdSec menyentuh batas 256 MiB 102 kali tanpa ada proses yang dimatikan. Pada satu saat sesudahnya, `memory.stat` menunjukkan memori milik prosesnya 16,9 MiB dan cache file 230,7 MiB. Pengukuran tambahan dengan batas 64 sampai 256 MiB, tanpa swap, menunjukkan LAPI kosong tetap jalan tanpa OOM dan prosesnya hanya perlu sekitar 20 MiB. Dari angka-angka itu disimpulkan bahwa puncak 256 MiB kemungkinan besar page cache yang bisa dibuang kernel. Itu inferensi: pengukuran tambahan tidak mengulang puncaknya, karena file image sudah ada di page cache host, dan saat-saat pertama sesudah start bisa terlewat. **Start pertama yang dingin dengan batas lebih kecil belum diuji.** Inferensi ini juga tidak berlaku untuk LAPI yang sudah berisi bouncer, alert, atau decision: itu belum diukur.
 
 ## Yang mengubah rekomendasi
 
@@ -139,15 +139,19 @@ Tidak ada penyimpangan yang memaksa perubahan kode. Rincian yang ditambahkan ata
 
 ## Hal yang harus ditangani (mulai fase 1)
 
-1. **Counter pesan keluar bisa terpakai dua kali.** Counter dimulai dari detik unix, jadi dua sesi dalam satu detik bisa memakai angka yang sama, sampai counter disimpan permanen. Akibatnya agent mungkin mengabaikan balasan dari server; apakah agent memang memeriksa counter ini belum terverifikasi.
+1. **Counter pesan keluar bisa terpakai dua kali.** Counter dimulai dari detik unix, jadi dua sesi dalam satu detik bisa memakai angka yang sama, sampai counter disimpan permanen. Akibatnya agent mungkin mengabaikan balasan dari server; apakah agent memang memeriksa counter ini belum terverifikasi. Kerjakan bersama butir 10, yaitu counter pesan masuk.
 2. **Antrean event dibatasi jumlah, bukan ukuran.** Batasnya 20.000 event; kasus terburuk sekitar 1,3 GB, jauh di atas anggaran 256 MB. Perlu batas dalam byte.
 3. **Tidak ada batas waktu diam sesudah agent terautentikasi.** Server yang mati listrik tetap tampil "terhubung" sampai menyambung ulang atau ada penulisan yang gagal. Status `disconnected` adalah pekerjaan fase 1.
 4. **Satu agent terdaftar bisa mengisi antrean itu dengan murah.** Payload 64 KB yang mudah dikompresi, saat pemroses event macet, cukup untuk memenuhinya.
-5. **Unit systemd menyalakan enrollment terbuka.** `deploy/systemd/gosentra.service` tidak memberi `--enroll-password-file`, sehingga siapa pun yang bisa menjangkau port 1515 bisa mendaftarkan agent. Harus diperbaiki sebelum dipasang di server mana pun.
+5. **Enrollment terbuka bila password tidak diberikan.** `deploy/systemd/gosentra.service` sekarang memberi `--enroll-password-file /etc/gosentra/enroll.pass`, sehingga service tidak mau start tanpa file berisi password; cara menyiapkannya ada di komentar unit itu. Binary-nya sendiri, bila dijalankan tanpa opsi tersebut, tetap membuka enrollment untuk siapa pun yang bisa menjangkau port 1515, dengan satu peringatan di log. Jalankan di luar unit itu selalu dengan opsinya.
 6. **Jumlah nama komponen `state_rows` per agent** (hanya API spike). Sempat tanpa batas; sudah dibatasi di commit `7cba3ee`. Penyimpanan inventory di fase berikutnya perlu batas serupa.
 7. **Enroll ulang mengambil alih nama.** Siapa pun yang punya password enrollment bisa mendaftarkan nama agent yang sudah ada; key diganti dan agent yang sedang jalan terputus. Agent mengirim sidik key lamanya (`K:`), yang sekarang diabaikan. Diputuskan bersama rancangan token sekali pakai.
 8. **Perilaku agent yang harus diikuti fase 1 dan 6:** path FIM di `data.index`; keepalive pertama 20 detik sesudah sambungan pertama; interval sinkronisasi digandakan sesudah `no_data`; keepalive menulis `x merged.mg` bila tanpa konfigurasi terpusat.
 9. **Belum diuji ke agent asli:** `checksum_fail`, pemetaan `ar.conf` dan pencabutan otomatis, push `merged.mg`, TLS 1.2, `#ping`, dan apakah agent memeriksa counter pesan dari manager.
+10. **Counter pesan masuk tidak diperiksa.** `gosentra` hanya memakai isi pesan dan membuang counternya. Siapa pun yang bisa merekam lalu lintas di jaringan server bisa mengirim ulang pesan rekaman: koneksinya diterima sebagai agent tersebut, sesi asli didesak keluar, dan baris log lama tercatat lagi. Jadi "counter persisten" di fase 1 berarti dua arah: keluar (butir 1) dan masuk.
+11. **Penulisan ke agent yang gagal menghentikan pembacaan.** Baris log yang sudah diterima di koneksi itu tetapi belum diproses hilang, tanpa catatan bahwa ada yang hilang.
+12. **Slot koneksi bisa dipenuhi pihak lain.** Port 1514 punya 256 slot yang dipakai bersama oleh agent dan koneksi yang belum terautentikasi; port 1515 punya 64. Peer di jaringan server bisa menahan slot itu bergiliran per 30 detik dan menunda agent yang mau menyambung ulang atau mendaftar. Selain itu, setiap pesan buruk menulis satu peringatan tanpa batas laju, sehingga log bisa dibanjiri.
+13. **Key agent disimpan tanpa enkripsi** di `client.keys` (mode file 0600), padahal spec 5.8 meminta enkripsi saat disimpan. Siapa pun yang bisa membaca file itu atau salinan cadangannya bisa menyamar sebagai agent dan membuka pesannya.
 
 ## Belum terverifikasi
 
@@ -172,3 +176,53 @@ Di luar protokol:
 - Unit systemd belum pernah dijalankan di systemd sungguhan, termasuk `MemoryMax` di CT unprivileged.
 - Workflow CI belum pernah jalan di GitHub (repo belum punya remote). Pemeriksaan yang sama (`scripts/check.sh`) lulus di container dev.
 - Agent selain 4.14.12 di Debian 12.
+- Perilaku agent asli saat antrean event penuh, sehingga startup dan keepalive tidak dibalas ack. Dugaan (belum diuji): sesudah lima kali gagal ia meminta key baru, seperti yang dilakukannya bila key-nya tidak dikenal ([protocol/wazuh-4.14.md](protocol/wazuh-4.14.md), bagian 1).
+
+## Pekerjaan kecil yang ditunda
+
+Dicatat di sini supaya tidak hilang. Tidak satu pun menghalangi mulainya fase 1.
+
+### Fase 1
+
+- Simpan key turunan per sesi, jangan diturunkan ulang tiap pesan (`remoted.rs`).
+- Batasi laju peringatan untuk pesan buruk (`remoted.rs`).
+- Begitu key pindah ke SQLite, `KeyStore` tetap harus punya cache di memori karena `get` berjalan di jalur async (`keystore.rs`).
+- `IngestEvent::RsyncState` perlu membawa isi pesan untuk responder rsync (`remoted.rs`).
+- Event perlu membawa waktu terima (`remoted.rs`).
+- Antrean keluar per agent dibatasi jumlah, bukan byte (`remoted.rs`).
+- Validasi `ip`, `groups`, `version`, dan `key_hash` dari request enrollment sebelum dipakai (`enroll.rs`).
+- `generate_raw_key` sebaiknya mewajibkan `CryptoRng` (`keys.rs`).
+- `encode` menerima `local` > 9999 (`secure.rs`).
+- `write_frame` tidak memeriksa masukannya (`frame.rs`).
+- Panic saat menangani pesan meninggalkan entri sesi basi di registry (`remoted.rs`).
+- Ada pemanggilan `tracing` selagi kunci registry dipegang (`remoted.rs`).
+- Sesi "terbaru" berarti yang terakhir terautentikasi, bukan yang terakhir diterima (`remoted.rs`).
+- Sesi yang sudah digantikan tidak mendapat `Disconnected` bila server berhenti (`remoted.rs`).
+- `authd.key` ditimpa tanpa peringatan bila `authd.crt` hilang (`authd.rs`).
+- Direktori induk tidak di-fsync sesudah `client.keys` diganti (`keystore.rs`).
+- Belum ada test: payload terbesar yang tidak bisa dikompresi terhadap `MAX_MSG` (`secure.rs`).
+- Belum ada test: `ChecksumMismatch` dan header yang salah (`secure.rs`).
+- Belum ada test: kasus tepi pesan control (`control.rs`).
+- Belum ada test: loop accept enrollment sesudah satu koneksi gagal (`tests/authd.rs`).
+- Belum ada test: batas waktu dan batas jumlah koneksi enrollment (`tests/authd.rs`).
+- Belum ada test yang membuktikan pembatalan mengenai koneksi enrollment yang sudah diterima (`tests/authd.rs`).
+- Belum ada test: enrollment dengan TLS 1.2 (`tests/authd.rs`).
+- Belum ada test: `create_private_dir` (`main.rs`).
+- Belum ada test di tingkat koneksi: frame panjang nol, zlib bomb, dan dua frame dalam satu pembacaan (`tests/remoted.rs`).
+- Test urutan event belum deterministik (`tests/remoted.rs`).
+- Fakta "dikirim dalam satu baris" untuk active response belum punya baris verifikasi (`protocol/wazuh-4.14.md`).
+- Kalimat tentang `begin`/`end`/`id` kaku (`protocol/wazuh-4.14.md`).
+- Bila `curl` gagal, skrip berakhir tanpa baris `FAIL` (`tests/e2e/runner/run.sh`).
+- Hasil tiap perintah `sed` tidak diperiksa satu per satu (`tests/e2e/agent/entrypoint.sh`).
+
+### Fase 6
+
+- Lengkapi test daftar nama active response yang diizinkan: `!` saja, `!!x`, nama berakhiran newline, huruf non-ASCII, dan escaping `origin_name` (`ar.rs`).
+- Cek e2e menghitung pesan FIM, bukan file yang berbeda (`tests/e2e/runner/run.sh`).
+
+### Fase 7
+
+- Pakai `flate2::bufread::ZlibDecoder` supaya tidak membuat buffer baru tiap pesan (`secure.rs`).
+- Container image berjalan sebagai root (`Dockerfile`); produksi memakai unit systemd.
+- Ganti atau periksa ulang provider `ring` rustls yang sudah deprecated (`authd.rs`).
+- Build target musl di CI begitu repo punya remote (`.github/workflows/ci.yml`).

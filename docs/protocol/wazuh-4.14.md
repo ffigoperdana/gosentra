@@ -51,6 +51,8 @@ K      = md5hex(raw_key) || 15 karakter pertama md5hex( md5hex(nama) || md5hex(i
 
 `raw_key` adalah key 64 hex dari enrollment. Semua hex huruf kecil.
 
+Prefix pada baris `masuk` ditulis opsional, tetapi `gosentra` mewajibkannya (koneksi yang pesan pertamanya, selain `#ping`, tidak membawa `!<id>!` ditutup), dan itu aman karena enrollment selalu menjawab dengan IP `any`, yang membuat agent mengirim prefix tersebut.
+
 | Fakta | Terverifikasi ke agent asli? |
 |---|---|
 | Framing `u32` little-endian, N paling besar 65536 | ya, fase 0, untuk framing; batas N belum diuji |

@@ -4,7 +4,7 @@ Tanggal: 29 Desember 2026. Mesin: Docker Desktop di Windows (Docker Engine 29.10
 
 ## Hasil
 
-VictoriaLogs, CrowdSec LAPI, dan `gosentra` berada di bawah batasnya pada kondisi idle dan beban ringan. Satu hal perlu diingat: puncak cgroup CrowdSec menyentuh tepat 256 MiB, yaitu batasnya, karena page cache yang bisa dibuang (lihat [Puncak cgroup](#puncak-cgroup-crowdsec)).
+VictoriaLogs, CrowdSec LAPI, dan `gosentra` berada di bawah batasnya pada kondisi idle dan beban ringan. Satu hal perlu diingat: puncak cgroup CrowdSec menyentuh tepat 256 MiB, yaitu batasnya, kemungkinan besar karena page cache yang bisa dibuang (lihat [Puncak cgroup](#puncak-cgroup-crowdsec)).
 
 | Komponen | Batas | Idle | Setelah 10.000 baris | Puncak cgroup | Lulus (`docker stats`) |
 |---|---|---|---|---|---|
@@ -61,11 +61,11 @@ Dilakukan terpisah dari skrip, hari yang sama, untuk memisahkan kebutuhan proses
 | 128 MiB | 22 MiB | 44 MiB | 0 | 0 | ok |
 | 64 MiB | 21 MiB | 41 MiB | 0 | 0 | ok |
 
-Yang didukung data ini: LAPI kosong bisa start dan menjawab dengan batas 64 MiB, dan prosesnya sendiri perlu sekitar 20 MiB. Jadi puncak 256 MiB pada jalan di atas adalah page cache yang bisa dibuang.
+Yang didukung data ini: LAPI kosong bisa start dan menjawab dengan batas 64 MiB, dan prosesnya sendiri perlu sekitar 20 MiB. Dari situ, dan dari `memory.stat` pada satu saat sesudah jalan 2 (16,9 MiB `anon`, 230,7 MiB `file`), disimpulkan bahwa puncak 256 MiB pada jalan di atas kemungkinan besar page cache yang bisa dibuang. Itu inferensi: puncaknya tidak terulang di pengukuran tambahan ini.
 
 Yang **tidak** ditunjukkan:
 
-- File image sudah ada di page cache host, sehingga pembacaan dingin pertama tidak dibebankan ke container ini. Itu sebabnya puncaknya lebih rendah daripada di jalan pertama.
+- File image sudah ada di page cache host, sehingga pembacaan dingin pertama tidak dibebankan ke container ini. Kemungkinan itu sebabnya puncaknya lebih rendah daripada di jalan pertama.
 - Saat-saat paling awal sebelum pembacaan `anon` mulai bisa terlewat.
 - LAPI-nya kosong: tanpa bouncer, alert, atau decision.
 
