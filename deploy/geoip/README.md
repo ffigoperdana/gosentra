@@ -27,8 +27,8 @@ File yang disebut tetapi hilang atau rusak membuat `gosentra` gagal start.
 File ini di-mmap. **Menimpa atau memotong file yang sedang dipakai (`cp` ke file tujuan, `>`, `scp` langsung) bisa membuat `gosentra` crash.** Salin dulu ke nama sementara di folder yang sama, lalu `mv`:
 
 ```
-cp GeoLite2-City.mmdb /etc/gosentra/geoip/GeoLite2-City.mmdb.new
-mv /etc/gosentra/geoip/GeoLite2-City.mmdb.new /etc/gosentra/geoip/GeoLite2-City.mmdb
+sudo cp GeoLite2-City.mmdb /etc/gosentra/geoip/GeoLite2-City.mmdb.new
+sudo mv /etc/gosentra/geoip/GeoLite2-City.mmdb.new /etc/gosentra/geoip/GeoLite2-City.mmdb
 ```
 
 File baru dimuat tanpa restart, dalam 10 detik. Kalau file baru rusak atau hilang, database lama tetap dipakai.

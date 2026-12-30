@@ -10,7 +10,7 @@ GoSentra adalah SIEM manager ringan berbasis Rust yang berbicara protokol Wazuh 
 | 1 | Ingest dan penyimpanan: enrollment dengan token, status agent, decoder, IP asli dan GeoIP, VictoriaLogs | selesai, [laporan](docs/fase-1-laporan.md) |
 | 2–7 | Dashboard, rule dan alert, CrowdSec, blokir, FIM dan inventory, hardening dan pilot | belum |
 
-Log server sudah bisa dikumpulkan dan dicari, tetapi belum ada dashboard, login, alert, atau blokir. Belum dipasang di server sungguhan. Sebelum mencobanya, baca "Yang perlu kamu ketahui atau putuskan" di [laporan fase 1](docs/fase-1-laporan.md#yang-perlu-kamu-ketahui-atau-putuskan).
+Log server sudah bisa dikumpulkan dan dicari, tetapi belum ada dashboard, login, alert, atau blokir. Belum dipasang di server sungguhan. Cara memasang server dan agent dari nol ada di [deploy/agent](deploy/agent/README.md). Sebelum mencobanya, baca "Yang perlu kamu ketahui atau putuskan" di [laporan fase 1](docs/fase-1-laporan.md#yang-perlu-kamu-ketahui-atau-putuskan).
 
 ## Mencari log
 
@@ -29,6 +29,7 @@ Contoh pencarian:
 | Error Laravel di satu server | `source:=laravel level:=error agent_name:=web01` |
 | IP dengan 404 terbanyak | `status_code:=404 \| stats by (src_ip) count() as jumlah \| sort by (jumlah desc) \| limit 10` |
 | Kata tertentu di isi baris | `"wp-login.php"` |
+| Agent yang kewalahan: `'full'` berarti ada baris yang ia buang | `location:="wazuh-agent" "Agent buffer"` |
 
 Rentang waktu dipilih di halaman itu, atau ditulis di query, misalnya `_time:1h`. Dari terminal server:
 
@@ -38,7 +39,9 @@ curl -s http://127.0.0.1:9428/select/logsql/query --data-urlencode 'query=_time:
 
 Field yang tersedia: `agent_name`, `agent_id`, `source`, `type`, `location`, `src_ip`, `peer_ip`, `method`, `url`, `status_code`, `bytes`, `host`, `user`, `user_agent`, `referer`, `level`, `program`, dan `geo.*`. Baris aslinya ada di `_msg`.
 
-Status agent: `gosentra agent list --data-dir /var/lib/gosentra`.
+Pencarian terakhir di tabel tidak menangkap semua baris yang dibuang agent; lihat [butir 1 laporan](docs/fase-1-laporan.md#1-agent-membuang-baris-saat-log-datang-terlalu-cepat-perlu-keputusan).
+
+Status agent: `sudo -u gosentra gosentra agent list --data-dir /var/lib/gosentra`.
 
 ## Menjalankan test
 
@@ -55,6 +58,7 @@ Cukup Docker Desktop; Rust tidak perlu dipasang di host.
 
 - [docs/DESIGN.md](docs/DESIGN.md): rancangan lengkap, keputusan, dan fase kerja.
 - [docs/protocol/wazuh-4.14.md](docs/protocol/wazuh-4.14.md): fakta protokol yang menjadi dasar implementasi.
+- [deploy/agent](deploy/agent/README.md): dari nol sampai log satu server bisa dicari, key baru untuk agent, dan yang diperiksa bila agent tidak tersambung.
 - [deploy/systemd](deploy/systemd): unit systemd; cara menyiapkannya ada di komentar tiap unit.
 - [deploy/bunkerweb](deploy/bunkerweb/README.md): mencatat IP asli client di BunkerWeb dan mengambil log-nya.
 - [deploy/geoip](deploy/geoip/README.md): memasang dan memperbarui database GeoIP.

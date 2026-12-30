@@ -19,7 +19,11 @@ Wants=network-online.target
 #
 # Each agent needs a token of its own to enroll. With the service running:
 #   sudo -u gosentra gosentra token create --data-dir /var/lib/gosentra
-# The agent reads the token from /var/ossec/etc/authd.pass.
+# deploy/agent/README.md describes how to install the agent and give it the token.
+#
+# To upgrade, stop the service before the new binary runs for the first time, even
+# if only to list the agents: each of its commands updates the database, and the
+# old version does not know the result.
 #
 # All other settings have a default. To change them, install gosentra.env.example
 # as /etc/gosentra/gosentra.env.
