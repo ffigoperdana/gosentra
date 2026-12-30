@@ -271,6 +271,10 @@ $runLoad = {
         "NOTE  Up to $($load.largest_backlog) lines waited in one agent. A stock agent keeps only 1024 while it is"
         '      offline, so it could have dropped lines here. The simulated one keeps them all.'
     }
+    if ($Rate -gt 500 * $Agents) {
+        "NOTE  Each agent was to send $('{0:N0}' -f ($Rate / $Agents)) lines/s. A stock agent sends at most 500 by default,"
+        '      so it could have dropped lines here even if gosentra kept up. The simulated one has no such limit.'
+    }
     if ($checks -cmatch '^FAIL') { throw 'a check has failed' }
 }
 

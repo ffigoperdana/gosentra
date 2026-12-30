@@ -7,10 +7,11 @@
 //!
 //! - It keeps all lines that it cannot send yet. A stock agent keeps 1024 while
 //!   it is offline and drops the others. [`Report::largest_backlog`] tells
-//!   whether it could have come to that.
+//!   whether it could have come to that, up to 500 lines per second.
 //! - It sends a line again if the connection ended while it was sending it.
-//! - It sends as fast as it can what has waited. A stock agent sends at most 500
-//!   events per second.
+//! - It sends as fast as it can. A stock agent sends at most 500 events per
+//!   second by default, so with more lines than that it drops some even if the
+//!   server keeps up. The backlog does not show this.
 
 use std::collections::VecDeque;
 use std::time::Duration;
