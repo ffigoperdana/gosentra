@@ -93,13 +93,19 @@ $runScenario = {
     # Runs the docker commands that the runner asks for, see `host` in
     # tests/e2e/runner/lib.sh. Only those that a scenario needs, because the
     # runner is a container and docker controls this machine.
-    $allowed = 'pause', 'unpause', 'stop', 'start', 'restart', 'kill', 'exec', 'logs'
+    $allowed = 'pause', 'unpause', 'stop', 'start', 'restart', 'kill', 'logs'
+    function Test-Request([string[]]$Arguments) {
+        if ($Arguments[0] -cne 'exec') { return $Arguments[0] -cin $allowed }
+        # Options such as --privileged come before the service. What comes after
+        # it runs in the container.
+        $Arguments[1] -ceq '-T' -and $Arguments[2] -cin 'agent', 'gosentra'
+    }
     function Invoke-Request {
         foreach ($request in @(Get-ChildItem $steps -Filter '*.ask' -ErrorAction SilentlyContinue)) {
             $step = Join-Path $steps $request.BaseName
             $arguments = @(Get-Content $request.FullName -ErrorAction Stop)
             Move-Item $request.FullName "$step.args" -ErrorAction Stop
-            if ($arguments[0] -cnotin $allowed) {
+            if (-not (Test-Request $arguments)) {
                 throw "FAIL the runner may not run: docker compose $arguments"
             }
             $output = @(docker @compose @arguments 2>&1 | ForEach-Object { "$_`n" })
@@ -170,17 +176,24 @@ try {
     foreach ($job in $running) {
         $left = $TimeoutSeconds - ((Get-Date) - $started).TotalSeconds
         $ended = Wait-Job $job -Timeout ([Math]::Max(1, $left))
+        # Now, because it can still end while its logs are saved.
+        $passed = $ended -and $job.State -eq 'Completed'
+        $end = if ($ended) { $job.PSEndTime } else { Get-Date }
         Write-Host "`n=== $($job.Name)"
         $logs = Start-Job -Name "saving the logs of $($job.Name)" -ScriptBlock $saveLogs `
             -ArgumentList $job.Name, $root, $composeFile
         $jobs += $logs
-        try { Complete-Job $logs 60 } catch { Write-Host "FAIL $_" }
+        try { Complete-Job $logs 60 }
+        catch {
+            Write-Host "FAIL $_"
+            $passed = $false
+        }
         Receive-Job $job -ErrorAction Continue
         if (-not $ended) { Write-Host "FAIL $($job.Name) has not ended within $TimeoutSeconds seconds" }
-        if ($job.State -ne 'Completed') { $failed += $job.Name }
-        $end = if ($ended) { $job.PSEndTime } else { Get-Date }
+        if (-not $passed) { $failed += $job.Name }
+        $verdict = if ($passed) { 'passed' } else { 'FAILED' }
         $took = $end - $job.PSBeginTime
-        Write-Host ('=== {0}: {1} after {2:N0}s' -f $job.Name, $job.State, $took.TotalSeconds)
+        Write-Host ('=== {0}: {1} after {2:N0}s' -f $job.Name, $verdict, $took.TotalSeconds)
     }
     if ($failed) { throw "failed: $($failed -join ', ')" }
     Write-Host "`ne2e: all passed: $($Scenario -join ', ')"
