@@ -49,7 +49,7 @@ Keputusan yang mengubah cara pakai atau menyimpang sedikit dari spec. Kalau ada 
 | 6 | Waktu log dipakai hanya bila menyebut zona waktu. Laravel bawaan, nginx error, dan syslog lama tidak menyebutnya, jadi memakai **waktu terima**. | Menebak zona bisa menggeser semua data 7 jam tanpa terlihat. |
 | 7 | Isi pesan disimpan sekali, di `_msg`. Field `message` di form rule nanti dipetakan ke `_msg`. | Menyimpan dua kali kira-kira menggandakan data mentah. Tambahan dari daftar field spec: `agent_id`, `location`, `peer_ip`, `program`, `user`. |
 | 8 | Fase 1 hanya menyimpan event log (`mq` 1). FIM, inventory, SCA, dan rootcheck dihitung di metrik, tidak disimpan. | Penyimpanannya adalah fase 6 di spec. |
-| 9 | Bila VictoriaLogs mati, data ditahan di memori (32 MB), lalu agent ditahan. Tidak ada spool ke disk. | Sesuai spec 9. Bila `gosentra` ikut dihentikan selagi VictoriaLogs mati, isi antrean itu hilang dan tercatat di metrik serta log. |
+| 9 | Bila VictoriaLogs mati, data ditahan di memori (32 MB), lalu agent ditahan. Tidak ada spool ke disk. | Sesuai spec 9. Bila `gosentra` ikut dihentikan selagi VictoriaLogs mati, isi antrean itu hilang dan tercatat di metrik serta log. **Koreksi 30 Desember 2026:** selagi ditahan, agent bawaan hanya menyimpan 1024 baris dan membuang selebihnya sendiri, tanpa terlihat oleh GoSentra. Antrean 32 MB (4 MB per agent) adalah penahan utamanya; menaikkan `logcollector.queue_size` di server adalah pilihan pemilik. |
 | 10 | Dua file uji GeoIP diunduh ke repo saat Task 9: `GeoIP2-City-Test.mmdb` (18.035 byte) dan `GeoLite2-ASN-Test.mmdb` (11.958 byte) dari `github.com/maxmind/MaxMind-DB` (lisensi Apache-2.0 atau MIT). | Menyetujui plan ini berarti mengizinkan unduhan itu. Database GeoIP sungguhan kamu unduh sendiri, karena butuh akun atau persetujuan lisensi. |
 | 11 | Proxy tepercaya, pemetaan lokasi, alamat VictoriaLogs, dan file GeoIP diatur lewat opsi atau environment `serve`. | Halaman Settings yang disebut spec belum ada di fase 1. |
 
@@ -59,7 +59,7 @@ Agent asli 4.14.12-1 dan VictoriaLogs v1.57.0 di Docker, kecuali yang bertanda "
 
 | Fakta | Akibat |
 |---|---|
-| Server **dimatikan** 80 detik: 800 dari 800 baris sampai. Agent mengunci logcollector saat offline dan melanjutkan dari posisi file terakhir. | Menahan agent tetap offline adalah cara aman menahan data. |
+| Server **dimatikan** 80 detik: 800 dari 800 baris sampai. Agent mengunci logcollector saat offline dan melanjutkan dari posisi file terakhir. | Menahan agent tetap offline adalah cara aman menahan data. **Koreksi 30 Desember 2026:** hanya sampai 1024 baris (`logcollector.queue_size` bawaan). logcollector tetap membaca file selagi agent offline dan membuang selebihnya; 800 baris kebetulan di bawah batas itu. Lihat bagian 7 di `docs/protocol/wazuh-4.14.md`. |
 | Server **dibekukan** 90 detik: 481 dari 900 baris sampai. Yang hilang adalah baris yang sudah terkirim ke koneksi lama. Agent memutus sesudah 60 detik tanpa ack, lalu menyambung lagi. | Koneksi lama harus dikuras sebelum ditutup (Task 5). |
 | Di Linux, data yang sudah diterima tetap bisa dibaca utuh sesudah peer menutup atau me-reset koneksi, juga sesudah `write` kita gagal (90.000 dari 90.000 byte di tiga skenario). | Kegagalan menulis tidak boleh menghentikan pembacaan. |
 | `remoted.verify_msg_id=0` di konfigurasi bawaan agent: agent tidak memeriksa counter dari server. | Butir 1 laporan gerbang berisiko rendah, tetapi counter tetap dibuat selalu naik. |
@@ -652,7 +652,7 @@ Isi satu baris: `_time` (RFC 3339, milidetik, UTC), `_msg`, `agent_id`, `agent_n
 | Skenario | Yang dilakukan | Lulus bila |
 |---|---|---|
 | base | enroll dengan token; tulis baris ke `/var/log/test/nginx-access.log` dan satu error Laravel multi-baris ke `/var/log/test/laravel.log` (`multi-line-regex`); probe `no_data`; active response | di VictoriaLogs baris nginx punya `source=nginx`, `src_ip`, `url`, `status_code=404`; Laravel satu event, `level=error`, `_msg` memuat stack trace; 3 baris FIM; `iptables` memuat aturan `DROP`; token kedua kali ditolak |
-| outage | `--event-queue-bytes 131072`; VictoriaLogs dihentikan 75 detik sambil 50 baris/detik ditulis | semua baris ada di VictoriaLogs dalam 120 detik sesudah hidup lagi |
+| outage | `--event-queue-bytes 131072`; VictoriaLogs dihentikan 75 detik sambil 50 baris/detik ditulis | semua baris ada di VictoriaLogs dalam 120 detik sesudah hidup lagi. **Koreksi 30 Desember 2026:** dengan antrean 131072 byte, agent harus menahan lebih dari 1024 baris, yang tidak bisa dilakukannya. `outage` kini memakai ukuran antrean bawaan, tanpa toleransi. Skenario kelima, `backpressure`, memakai 131072 byte dengan 10 baris/detik. Di `freeze` dan `backpressure`, yang boleh hilang hanya baris yang dibuang agent saat memutus koneksi: satu per putus, atau dua bila pesannya terpotong |
 | freeze | `docker pause gosentra` 75 detik, 10 baris/detik; lalu `docker compose restart gosentra` sambil menulis | semua baris dari kedua bagian ada (kode fase 0 kehilangan 419 dari 900) |
 | offline | `--agent-idle-timeout 30`; `docker pause agent`; lalu agent dihentikan paksa dan `queue/rids` dikembalikan ke salinan lama | status `disconnected` ≤ 60 detik dan `active` lagi sesudah `unpause`; agent dengan counter mundur tersambung sendiri ≤ 120 detik |
 

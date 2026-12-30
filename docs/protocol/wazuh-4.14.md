@@ -168,8 +168,19 @@ Payload yang bukan control:
 |---|---|
 | `<location>` memakai glob, seperti `glob-*.log` | path file yang sebenarnya, bukan polanya |
 | File di-rename lalu dibuat baru dengan nama lama | selalu path di konfigurasi, juga untuk baris yang sesudah rename masih ditulis ke file lama. Tidak ada baris yang hilang |
-| File baru yang cocok dengan glob | baru ditemukan saat pemeriksaan berikutnya, tiap 64 detik (`logcollector.vcheck_files`), dan dibaca mulai dari akhir file. **Baris yang sudah ada di dalamnya tidak pernah dikirim**: dari tiga file yang ditulis satu baris per detik, 12, 5, dan 62 baris pertama hilang |
+| File baru yang cocok dengan glob | baru ditemukan saat pemeriksaan berikutnya, tiap 64 detik (`logcollector.vcheck_files`), dan dibaca mulai dari akhir file. **Baris yang sudah ada di dalamnya tidak pernah dikirim**: dari tiga file yang ditulis satu baris per detik, 12, 5, dan 62 baris pertama hilang. `<only-future-events>no</only-future-events>` tidak mengubahnya (lihat di bawah) |
 | File disalin lalu dikosongkan (`copytruncate`) dan langsung terisi lebih panjang dari semula | diuji sekali: agent tidak melihat bahwa file itu dikosongkan dan melanjutkan dari posisi lama, sehingga awal isi barunya hilang |
+
+`<only-future-events>no</only-future-events>` di blok `localfile`, dibandingkan dengan agent tanpa opsi itu (diuji sekali, 30 Desember 2026):
+
+| Keadaan | Dengan `no` | Bawaan |
+|---|---|---|
+| Start pertama agent, file sudah berisi 5 baris | baris lama tidak dikirim | sama |
+| File baru yang cocok dengan glob (80 baris, satu per detik) | baris 1–17 hilang | baris 1–19 hilang |
+| Baris yang ditulis selagi agent berhenti, ke file yang sudah dipantau | **dikirim** (3 dari 3 di tiap file) | hilang |
+| File yang dibuat selagi agent berhenti | isi lamanya tidak dikirim | sama |
+
+Jadi opsi itu berguna saat agent di-restart dan tidak membanjiri server saat start pertama; tidak ada baris yang terkirim dua kali. Untuk log harian Laravel opsi itu tidak menolong: baris pertama tiap hari, sampai 64 detik, tetap hilang.
 
 Sumber: [src/remoted/secure.c](https://github.com/wazuh/wazuh/blob/v4.14.12/src/remoted/secure.c)
 
@@ -238,7 +249,7 @@ Diuji dengan agent 4.14.12-1 dan konfigurasi bawaannya pada 29–30 Desember 202
 |---|---|
 | Tanpa ack selama 60 detik (`time-reconnect`), agent memutus koneksi (`Server unavailable. Setting lock.`), lalu menyambung lagi sendiri. | Server yang macet lebih dari semenit selalu mendapat koneksi baru di samping koneksi lama. Koneksi lama harus dikuras. |
 | Data yang sudah terkirim ke koneksi lama tidak dikirim ulang. Kode fase 0, yang membuang koneksi lama, kehilangan 419 dari 900 baris saat dibekukan 90 detik. | Menutup koneksi lama tanpa mengurasnya membuang baris. |
-| Agent menutup koneksi lama walau isi buffer kirimnya belum sampai. Kernel agent tetap mengirimkannya, **kecuali server menulis ke koneksi itu**: kernel agent membalas dengan reset dan membuang sisanya. Pada 2 dari 36 pembekuan, ack yang terlambat menghilangkan 257 dan 306 baris. | GoSentra baru menjawab sesudah semua kiriman agent terbaca. |
+| Agent menutup koneksi lama walau isi buffer kirimnya belum sampai. Kernel agent tetap mengirimkannya, **kecuali server menulis ke koneksi itu**: kernel agent membalas dengan reset dan membuang sisanya. Pada 2 dari 36 pembekuan, ack yang terlambat menghilangkan 257 dan 306 baris. | GoSentra baru menjawab sesudah semua kiriman agent terbaca. Bila ack terakhir paling lama 30 detik yang lalu, agent pasti belum menyerah, dan jawaban ditahan paling lama 5 detik; tanpa batas itu, agent yang mengirim 1000 baris per detik tidak pernah mendapat ack. |
 | Di Linux, data yang sudah diterima kernel tetap bisa dibaca utuh sesudah peer menutup atau me-reset koneksi, juga sesudah `write` kita gagal (90.000 dari 90.000 byte di tiga skenario). | Kegagalan menulis tidak boleh menghentikan pembacaan. |
 | Sumber: counter keluar ditulis tanpa fsync, dan beberapa thread bisa mengirim pesan N+1 sebelum N. | Lihat bagian 2. |
 
@@ -254,16 +265,37 @@ Agent bawaan **tidak** menyimpan baris tanpa batas selagi offline. Kesimpulan aw
 
 Dengan `logcollector.queue_size=100000` di `local_internal_options.conf`, 8 gangguan VictoriaLogs selama 75 detik (50 baris per detik) tidak lagi kehilangan baris karena antrean penuh; yang tersisa hanya 2 baris pada masing-masing dari 3 kejadian `Partial write`.
 
+Untuk gangguan yang lebih panjang, opsi itu saja **tidak cukup**. Saat tersambung lagi, logcollector menyerahkan antreannya sekaligus ke `client_buffer` milik agentd (bawaan 5000 event, dikirim 500 per detik), dan agentd membuang yang tidak muat (`Agent buffer is full: Events may be lost.`). Diukur 30 Desember 2026, masing-masing sekali, dengan `gosentra` dimatikan dan antrean 100000 baris diisi:
+
+| `client_buffer` di `ossec.conf` | Baris yang ditahan | Yang sampai |
+|---|---|---|
+| bawaan | 100000 | sekitar 5300 |
+| `<queue_size>100000</queue_size>` | 90000 | semua, dalam 200 detik |
+| `<disabled>yes</disabled>` | 90000 | semua, dalam 50 detik |
+
+Memori agent (RSS) pada pengukuran yang sama:
+
+| `logcollector.queue_size` | Panjang baris | logcollector saat kosong | logcollector saat penuh |
+|---|---|---|---|
+| 1024 (bawaan) | 100 byte | 6,7 MiB | 7,0 MiB |
+| 100000 | 100 byte | 6,8 MiB | 27,5 MiB |
+| 100000 | 300 byte | 6,9 MiB | 47,3 MiB |
+
+Antrean yang kosong tidak memakan memori tambahan. Sesudah pernah penuh, memorinya tidak segera kembali: 250 detik kemudian masih 23 MiB. agentd tetap 8–10 MiB, kecuali dengan `client_buffer` 100000 event: puncaknya 21 MiB. Agent uji memakai nilai bawaan; menaikkannya di server adalah pilihan pemilik.
+
 ### Hasil skenario e2e
 
-`scripts/e2e.ps1` dijalankan dua kali berturut-turut pada 30 Desember 2026, dengan konfigurasi bawaan agent:
+`scripts/e2e.ps1` dijalankan dua kali berturut-turut pada 30 Desember 2026, dengan konfigurasi bawaan agent. Kedua run lulus tanpa satu pun baris hilang:
 
 | Skenario | Hasil di kedua run |
 |---|---|
 | `base` | lulus: 20 dari 20 baris, stack trace Laravel sebagai satu event, `no_data` dijawab dengan baris FIM, `DROP` terpasang di `iptables`, token yang sudah terpakai ditolak dengan `Invalid password` |
-| `freeze` | lulus: 850 dari 850 baris dengan `gosentra` dibekukan 75 detik, dan 300 dari 300 dengan `gosentra` di-restart. Bisa gagal sewaktu-waktu karena baris yang hilang tepat saat agent memutus koneksi (tabel di atas) |
-| `offline` | lulus: `disconnected` 37 detik sesudah agent dibekukan, `active` lagi 9–10 detik sesudah dilanjutkan; agent dengan counter lama tersambung sendiri dan 50 dari 50 baris sesudahnya sampai |
-| `outage` | **gagal**: 3946 dan 3950 dari 4750 baris sampai. Sisanya dibuang agent sesudah antrean 1024 barisnya penuh |
+| `outage` | lulus: 4750 dari 4750 baris (50 per detik) dengan VictoriaLogs mati 75 detik dan ukuran antrean bawaan; agent tidak terputus |
+| `backpressure` | lulus: 1200 dari 1200 baris (10 per detik) dengan antrean `gosentra` hanya 128 KiB dan VictoriaLogs mati 77 detik; agent terputus, menahan barisnya, lalu tersambung lagi sendiri |
+| `freeze` | lulus: 850 dari 850 baris dengan `gosentra` dibekukan 75 detik, dan 300 dari 300 dengan `gosentra` di-restart |
+| `offline` | lulus: `disconnected` 37–38 detik sesudah agent dibekukan, `active` lagi 9–10 detik sesudah dilanjutkan; agent dengan counter lama tersambung sendiri dan 50 dari 50 baris sesudahnya sampai |
+
+Hanya `freeze` dan `backpressure` boleh kehilangan baris yang dibuang agent saat memutus koneksi (tabel di atas): paling banyak satu per putus, atau dua bila pesannya terpotong. Skenario mencetaknya sebagai `NOTE`; selebihnya gagal. Dengan 50 baris per detik, `backpressure` kehilangan 969 dari 6000 baris karena antrean 1024 baris agent penuh.
 
 ## 8. Fakta di sekitar protokol
 
