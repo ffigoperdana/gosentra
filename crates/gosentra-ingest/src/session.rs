@@ -8,9 +8,9 @@
 //!    it takes itself for offline. It then holds 1024 lines and loses, on its
 //!    own side, what its log files get beyond that. A newer connection makes
 //!    this one close.
-//! 3. *Registered*: messages are read, checked, queued and answered. Answers
-//!    wait until nothing is left to read, because one that comes too late can
-//!    destroy what the agent has sent, see [`wait_until_read`].
+//! 3. *Registered*: messages are read, checked, queued and answered. Unless the
+//!    agent is sure to be there, an answer waits until nothing is left to read,
+//!    because it could destroy what the agent has sent, see [`wait_until_read`].
 //! 4. *Draining*, once a newer connection takes over, the server stops or
 //!    writing fails. Nothing is answered any more and the connection is closed
 //!    for writing, which makes the agent close it. What it has sent by then is
@@ -63,6 +63,13 @@ const RSYNC_QUEUE: char = '5';
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the writer looks whether everything from the agent is read.
 const UNREAD_CHECK: Duration = Duration::from_millis(10);
+/// For this long after an ack, the agent has not given up the connection. It
+/// does so 60 seconds after the last ack, or when it could not send for 30.
+const IN_CONTACT: Duration = Duration::from_secs(30);
+/// Meanwhile, an answer waits no longer than this for everything to be read,
+/// or an agent that sends all the time would not get any. The next keepalive
+/// comes after 20 seconds, so its ack is in time again.
+const ANSWER_DELAY: Duration = Duration::from_secs(5);
 /// Bytes that may wait to be written to one agent.
 const OUTBOUND_BYTES: usize = 1 << 20;
 /// Counted for each of these messages on top of its payload.
@@ -451,16 +458,33 @@ impl Service {
         if counter == First::Accepted {
             self.withdraw_counter_reset(agent).await;
         }
-        let result = self.read_messages(&mut frames, &session, first).await;
+        let mut result = self.read_messages(&mut frames, &session, first).await;
 
         session.stop.cancel();
+        // The system reports an error only once. If the writer got it, the
+        // connection seems to have ended normally.
+        if let Ok(Some(err)) = writer.await
+            && matches!(result, Ok(()) | Err(SessionError::Truncated))
+        {
+            result = Err(SessionError::Io(err));
+        }
         if let Err(err) = &result {
             self.count_unhandled(&mut frames, agent, err).await;
         }
-        let _ = writer.await;
         // The connection is closed before its successor goes on.
         drop(frames);
         drop(guard);
+        if let Err(SessionError::Io(err)) = &result
+            && let Some(suppressed) = agent.logs.connection_failed.allow()
+        {
+            tracing::warn!(
+                %peer,
+                agent_id = ?agent.id,
+                error = ?err,
+                suppressed,
+                "agent connection failed, events may be lost"
+            );
+        }
         if let Some(suppressed) = agent.logs.session_ended.allow() {
             tracing::info!(%peer, agent_id = ?agent.id, suppressed, "agent session ended");
         }
@@ -884,20 +908,18 @@ impl FrameReader {
 
 /// Writes queued messages until the session ends, and ends it if writing is no
 /// longer possible. Then closes the connection for writing, which dropping
-/// `stream` does.
+/// `stream` does. Returns the error if the connection has failed.
 async fn run_writer(
     stream: OwnedWriteHalf,
     queued: mpsc::UnboundedReceiver<Queued>,
     agents: Arc<AgentDirectory>,
     session: Arc<Session>,
-) {
+) -> Option<io::Error> {
     let _stop_on_exit = session.stop.clone().drop_guard();
     let agent = &session.agent;
     let written = write_messages(stream, queued, &agents, agent);
     match session.stop.run_until_cancelled(written).await {
-        Some(Err(SessionError::Io(err))) => {
-            tracing::debug!(error = ?err, "writing to agent failed");
-        }
+        Some(Err(SessionError::Io(err))) => return Some(err),
         Some(Err(SessionError::Store(err))) => {
             tracing::error!(agent_id = ?agent.id, error = ?err, "closing agent connection");
         }
@@ -906,6 +928,7 @@ async fn run_writer(
         }
         Some(Ok(())) | None => {}
     }
+    None
 }
 
 async fn write_messages(
@@ -916,11 +939,14 @@ async fn write_messages(
 ) -> Result<(), SessionError> {
     let mut counter = TxCounter::new(agents, agent);
     let mut out = BytesMut::new();
+    // The agent has just connected.
+    let mut last_ack = Instant::now();
     while let Some(first) = queued.recv().await {
-        wait_until_read(stream.as_ref()).await;
+        wait_until_read(stream.as_ref(), last_ack).await?;
         let mut next = Some(first);
         while let Some(Queued { item, _room }) = next {
             out.clear();
+            let is_ack = matches!(&item, Outbound::Message(payload) if payload == ACK.as_bytes());
             match item {
                 Outbound::Pong => write_frame(PONG, &mut out)?,
                 // Encoded here, so that the counters rise in the order of sending.
@@ -931,25 +957,46 @@ async fn write_messages(
                 }
             }
             stream.write_all(&out).await?;
+            if is_ack {
+                last_ack = Instant::now();
+            }
             next = queued.try_recv().ok();
         }
     }
     Ok(())
 }
 
-/// Waits until the session has read everything that the agent has sent.
+/// Waits until the session has read everything that the agent has sent, but only
+/// for [`ANSWER_DELAY`] while the agent is [`IN_CONTACT`].
 ///
 /// An agent that got no answer for too long has closed the connection, which
 /// shows only after its last byte. Its system still delivers what it had no
 /// room for here, but answers a write with a reset and throws the rest away.
-async fn wait_until_read(stream: &TcpStream) {
+async fn wait_until_read(stream: &TcpStream, last_ack: Instant) -> io::Result<()> {
+    let waiting_since = Instant::now();
     let mut checks = 0;
     // Twice, because more may be on its way once there is room again.
     while checks < 2 {
-        let unread = timeout(Duration::ZERO, stream.peek(&mut [0])).await;
-        checks = if unread.is_ok() { 0 } else { checks + 1 };
+        // Before each check, so that nothing comes unnoticed after the last one.
         sleep(UNREAD_CHECK).await;
+        // The timeout takes 1 to 2 ms, enough for the agent's system to learn of
+        // the room and to fill it. If the round trip takes longer, this can miss
+        // something, but the first version is for private networks.
+        let Ok(unread) = timeout(Duration::ZERO, stream.peek(&mut [0])).await else {
+            checks += 1;
+            continue;
+        };
+        unread?;
+        checks = 0;
+        // The age of the ack counts now, not when the wait began, because the
+        // server may have been frozen in between.
+        if waiting_since.elapsed() >= ANSWER_DELAY
+            && last_ack.elapsed() <= IN_CONTACT + ANSWER_DELAY
+        {
+            break;
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]

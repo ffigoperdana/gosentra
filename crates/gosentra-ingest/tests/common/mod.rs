@@ -175,13 +175,17 @@ impl FakeAgent {
     /// Waits until all that was written has arrived at the server's socket,
     /// whether or not the server has read it.
     pub async fn wait_until_received(&self) {
+        // Both, because a connection of another test can have one of them.
         let port = format!(":{:04X}", self.local_addr().port());
+        let peer_port = format!(":{:04X}", self.stream.peer_addr().unwrap().port());
         let is_received = || {
             let sockets = fs::read_to_string("/proc/net/tcp").unwrap();
             sockets.lines().any(|socket| {
                 let fields: Vec<_> = socket.split_whitespace().collect();
-                // The bytes that are not acknowledged, then those not read.
-                fields[1].ends_with(&port) && fields[4].starts_with("00000000:")
+                fields[1].ends_with(&port)
+                    && fields[2].ends_with(&peer_port)
+                    // The bytes that are not acknowledged, then those not read.
+                    && fields[4].starts_with("00000000:")
             })
         };
         let received = async {

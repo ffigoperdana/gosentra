@@ -146,6 +146,7 @@ pub(crate) struct LogLimits {
 pub(crate) struct AgentLogs {
     pub(crate) connected: LogLimiter,
     pub(crate) session_ended: LogLimiter,
+    pub(crate) connection_failed: LogLimiter,
     pub(crate) rolled_back: LogLimiter,
     pub(crate) skipped_replay: LogLimiter,
 }

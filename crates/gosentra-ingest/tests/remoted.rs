@@ -1,10 +1,12 @@
 mod common;
 
 use std::fs::{self, File};
+use std::future::ready;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
@@ -289,6 +291,14 @@ async fn send_lines(agent: &mut FakeAgent, numbers: Range<usize>) {
         write_frame(&msg, &mut out).unwrap();
     }
     agent.write_bytes(&out).await;
+}
+
+/// Sends lines of which some stay on their way, because a blocked server has no
+/// room for them.
+async fn send_more_than_fits(agent: &mut FakeAgent, numbers: Range<usize>) {
+    send_lines(agent, numbers).await;
+    let received = timeout(QUIET, agent.wait_until_received()).await;
+    assert!(received.is_err(), "the server has room for all lines");
 }
 
 /// The value of the counter `name` with this label. Reading resets all of them.
@@ -622,6 +632,76 @@ async fn reset_connection_counts_as_a_loss() {
     assert_eq!(dropped_events(&recorder, "failed"), 1);
 }
 
+/// The system reports the reset only once. Here it is the writer that gets the
+/// report, because the session waits for the queue.
+#[tokio::test]
+async fn reset_noticed_while_an_answer_waits_counts_as_a_loss() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start_with(small_queue).await;
+    let mut agent = server.start_agent().await;
+    let mut frames = BytesMut::new();
+    write_frame(&agent.seal(KEEPALIVE), &mut frames).unwrap();
+    for n in 0..20 {
+        let line = agent.seal(format!("1:/a:line {n}").as_bytes());
+        write_frame(&line, &mut frames).unwrap();
+    }
+    agent.write_bytes(&frames).await;
+    // The server shares the only thread, so it has not answered yet.
+    agent.reset();
+    sleep(QUIET).await;
+
+    server.assert_next_lines(0..20).await;
+    server.wait_until_offline().await;
+    assert_eq!(dropped_events(&recorder, "failed"), 1);
+}
+
+/// There is always something left to read, although the server keeps up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steady_fast_sender_gets_its_acks() {
+    let server = start().await;
+    let mut agent = server.start_agent().await;
+    let line = [&b"1:/a:"[..], &[b'x'; 250]].concat();
+    for keepalive in 0..2 {
+        agent.send(KEEPALIVE).await;
+        let sent_at = Instant::now();
+        let ack = loop {
+            assert!(
+                sent_at.elapsed() < Duration::from_secs(8),
+                "no ack for keepalive {keepalive}"
+            );
+            // Timers of tokio are too coarse for a steady pace. The server has
+            // other threads.
+            thread::sleep(Duration::from_micros(500));
+            tokio::select! {
+                biased;
+                ack = agent.recv() => break ack,
+                () = ready(()) => {}
+            }
+            agent.send(&line).await;
+        };
+        assert_eq!(ack.as_deref(), Some(ACK));
+    }
+}
+
+/// An agent that got its last ack in time gets the next one as well, however
+/// much is left to read.
+#[tokio::test]
+async fn acks_do_not_wait_for_a_full_queue() {
+    let mut server = start_with(small_queue).await;
+    let mut agent = server.start_agent().await;
+    for _ in 0..3 {
+        let_time_pass(Duration::from_secs(20)).await;
+        agent.send(KEEPALIVE).await;
+        send_lines(&mut agent, 0..500).await;
+        // The keepalive is read now, but not all of the lines.
+        server.assert_next_lines(0..10).await;
+        let_time_pass(Duration::from_secs(6)).await;
+        assert_eq!(agent.recv().await.as_deref(), Some(ACK));
+        server.assert_next_lines(10..500).await;
+    }
+}
+
 /// The agent gave up while the server did not read. Its system still has lines
 /// to deliver, but throws them away if the server writes to it now.
 #[tokio::test]
@@ -629,12 +709,30 @@ async fn late_reply_does_not_destroy_lines_on_their_way() {
     let mut server = start_with(small_queue).await;
     let mut agent = server.start_blocked_agent(20).await;
     agent.send(KEEPALIVE).await;
-    // More than the receive buffer of the server has room for.
-    send_lines(&mut agent, 20..4000).await;
+    send_more_than_fits(&mut agent, 20..4000).await;
     drop(agent);
 
     server.assert_next_lines(0..4000).await;
 }
+
+/// As above, but the server needs so long to read the lines that an agent that
+/// is certainly there would have got its answer meanwhile.
+#[tokio::test]
+async fn late_reply_waits_for_a_slow_queue() {
+    let mut server = start_with(small_queue).await;
+    let mut agent = server.start_blocked_agent(20).await;
+    agent.send(KEEPALIVE).await;
+    send_more_than_fits(&mut agent, 20..4000).await;
+    drop(agent);
+    let_time_pass(Duration::from_secs(31)).await;
+
+    // The keepalive is read now.
+    server.assert_next_lines(0..100).await;
+    let_time_pass(Duration::from_secs(6)).await;
+    sleep(QUIET).await;
+    server.assert_next_lines(100..4000).await;
+}
+
 /// Checks the counters as well: the startup of the second connection has a
 /// higher one than all the lines that are still to be read from the first.
 #[tokio::test]
