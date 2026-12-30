@@ -656,12 +656,44 @@ async fn reset_noticed_while_an_answer_waits_counts_as_a_loss() {
     assert_eq!(dropped_events(&recorder, "failed"), 1);
 }
 
+/// The writer gets no answer out, because the agent has closed the connection.
+/// Everything that it sent before is there, so nothing is lost.
+#[tokio::test]
+async fn answers_to_a_closed_connection_are_no_loss() {
+    let recorder = DebuggingRecorder::new();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let mut server = start_with(small_queue).await;
+    let mut agent = server.start_agent().await;
+    agent.send(KEEPALIVE).await;
+    send_lines(&mut agent, 0..250).await;
+    agent.send(KEEPALIVE).await;
+    send_lines(&mut agent, 250..500).await;
+    agent.wait_until_received().await;
+    drop(agent);
+
+    // The answer to each keepalive, once it is read. The first one makes the
+    // system of the agent refuse the second one.
+    server.assert_next_lines(0..10).await;
+    let_time_pass(Duration::from_secs(5)).await;
+    sleep(QUIET).await;
+    server.assert_next_lines(10..260).await;
+    let_time_pass(Duration::from_secs(5)).await;
+    sleep(QUIET).await;
+    server.assert_next_lines(260..500).await;
+    server.wait_until_offline().await;
+    assert_eq!(dropped_events(&recorder, "failed"), 0);
+}
+
 /// There is always something left to read, although the server keeps up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steady_fast_sender_gets_its_acks() {
+    const PACE: Duration = Duration::from_micros(500);
+
     let server = start().await;
     let mut agent = server.start_agent().await;
     let line = [&b"1:/a:"[..], &[b'x'; 250]].concat();
+    let started = Instant::now();
+    let mut lines = 0;
     for keepalive in 0..2 {
         agent.send(KEEPALIVE).await;
         let sent_at = Instant::now();
@@ -672,16 +704,19 @@ async fn steady_fast_sender_gets_its_acks() {
             );
             // Timers of tokio are too coarse for a steady pace. The server has
             // other threads.
-            thread::sleep(Duration::from_micros(500));
+            thread::sleep((PACE * lines).saturating_sub(started.elapsed()));
             tokio::select! {
                 biased;
                 ack = agent.recv() => break ack,
                 () = ready(()) => {}
             }
             agent.send(&line).await;
+            lines += 1;
         };
         assert_eq!(ack.as_deref(), Some(ACK));
     }
+    let rate = f64::from(lines) / started.elapsed().as_secs_f64();
+    assert!(rate >= 1000.0, "only {rate:.0} lines per second");
 }
 
 /// An agent that got its last ack in time gets the next one as well, however
@@ -696,7 +731,7 @@ async fn acks_do_not_wait_for_a_full_queue() {
         send_lines(&mut agent, 0..500).await;
         // The keepalive is read now, but not all of the lines.
         server.assert_next_lines(0..10).await;
-        let_time_pass(Duration::from_secs(6)).await;
+        let_time_pass(Duration::from_secs(4)).await;
         assert_eq!(agent.recv().await.as_deref(), Some(ACK));
         server.assert_next_lines(10..500).await;
     }
@@ -731,6 +766,29 @@ async fn late_reply_waits_for_a_slow_queue() {
     let_time_pass(Duration::from_secs(6)).await;
     sleep(QUIET).await;
     server.assert_next_lines(100..4000).await;
+}
+
+/// The agent could not send any more when it got the ack, so it gives up sooner
+/// than 30 seconds after it.
+#[tokio::test]
+async fn late_command_does_not_destroy_lines_on_their_way() {
+    let mut server = start_with(small_queue).await;
+    let mut agent = server.start_agent().await;
+    agent.send(KEEPALIVE).await;
+    send_more_than_fits(&mut agent, 0..4000).await;
+    let_time_pass(Duration::from_secs(5)).await;
+    assert_eq!(agent.recv().await.as_deref(), Some(ACK));
+
+    let_time_pass(Duration::from_secs(23)).await;
+    server.handle.send("001", b"hi".to_vec()).unwrap();
+    // The writer has it when the time passes.
+    sleep(Duration::from_millis(20)).await;
+    let_time_pass(Duration::from_secs(2)).await;
+    // It is stuck for 30 seconds now.
+    drop(agent);
+    let_time_pass(Duration::from_secs(4)).await;
+    sleep(QUIET).await;
+    server.assert_next_lines(0..4000).await;
 }
 
 /// Checks the counters as well: the startup of the second connection has a

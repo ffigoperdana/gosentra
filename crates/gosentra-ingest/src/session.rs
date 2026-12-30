@@ -21,7 +21,7 @@
 //! opened, or if the receiver of the events is gone. The events that this or a
 //! limit throws away are counted as far as they have been read.
 
-use std::io;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -63,13 +63,14 @@ const RSYNC_QUEUE: char = '5';
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often the writer looks whether everything from the agent is read.
 const UNREAD_CHECK: Duration = Duration::from_millis(10);
-/// For this long after an ack, the agent has not given up the connection. It
-/// does so 60 seconds after the last ack, or when it could not send for 30.
-const IN_CONTACT: Duration = Duration::from_secs(30);
-/// Meanwhile, an answer waits no longer than this for everything to be read,
-/// or an agent that sends all the time would not get any. The next keepalive
-/// comes after 20 seconds, so its ack is in time again.
-const ANSWER_DELAY: Duration = Duration::from_secs(5);
+/// An answer waits no longer than this for everything to be read, as long as the
+/// agent is in contact. One that sends all the time would not get any otherwise.
+const ANSWER_DELAY: Duration = Duration::from_secs(4);
+/// How old the last ack may be for the agent to count as in contact. The agent
+/// gives up when it could not send for 30 seconds, and it may have got stuck
+/// while that ack waited. The next ack still is in time: a keepalive comes every
+/// 20 seconds. (Without an ack, the agent gives up after 60 seconds.)
+const IN_CONTACT: Duration = Duration::from_secs(30).saturating_sub(ANSWER_DELAY);
 /// Bytes that may wait to be written to one agent.
 const OUTBOUND_BYTES: usize = 1 << 20;
 /// Counted for each of these messages on top of its payload.
@@ -908,7 +909,7 @@ impl FrameReader {
 
 /// Writes queued messages until the session ends, and ends it if writing is no
 /// longer possible. Then closes the connection for writing, which dropping
-/// `stream` does. Returns the error if the connection has failed.
+/// `stream` does. Returns the error if events may be lost with the connection.
 async fn run_writer(
     stream: OwnedWriteHalf,
     queued: mpsc::UnboundedReceiver<Queued>,
@@ -919,6 +920,9 @@ async fn run_writer(
     let agent = &session.agent;
     let written = write_messages(stream, queued, &agents, agent);
     match session.stop.run_until_cancelled(written).await {
+        // Not a loss. Either the end of what the agent sent had arrived before it
+        // refused an answer, or the session has got the error itself.
+        Some(Err(SessionError::Io(err))) if err.kind() == ErrorKind::BrokenPipe => {}
         Some(Err(SessionError::Io(err))) => return Some(err),
         Some(Err(SessionError::Store(err))) => {
             tracing::error!(agent_id = ?agent.id, error = ?err, "closing agent connection");
@@ -966,12 +970,15 @@ async fn write_messages(
     Ok(())
 }
 
-/// Waits until the session has read everything that the agent has sent, but only
-/// for [`ANSWER_DELAY`] while the agent is [`IN_CONTACT`].
+/// Waits until the session has read everything that the agent has sent, or for
+/// [`ANSWER_DELAY`] if the agent is [`IN_CONTACT`] then.
 ///
 /// An agent that got no answer for too long has closed the connection, which
 /// shows only after its last byte. Its system still delivers what it had no
 /// room for here, but answers a write with a reset and throws the rest away.
+///
+/// This can still happen to an agent in contact: if it is stopped, or if it got
+/// stuck long before the keepalive of the last ack was read.
 async fn wait_until_read(stream: &TcpStream, last_ack: Instant) -> io::Result<()> {
     let waiting_since = Instant::now();
     let mut checks = 0;
@@ -988,11 +995,7 @@ async fn wait_until_read(stream: &TcpStream, last_ack: Instant) -> io::Result<()
         };
         unread?;
         checks = 0;
-        // The age of the ack counts now, not when the wait began, because the
-        // server may have been frozen in between.
-        if waiting_since.elapsed() >= ANSWER_DELAY
-            && last_ack.elapsed() <= IN_CONTACT + ANSWER_DELAY
-        {
+        if waiting_since.elapsed() >= ANSWER_DELAY && last_ack.elapsed() <= IN_CONTACT {
             break;
         }
     }
