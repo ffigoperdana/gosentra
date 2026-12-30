@@ -170,6 +170,18 @@ fn data_dir_is_private() {
     assert_eq!(mode(&data_dir.join("gosentra.db")), 0o600);
 }
 
+/// SQLite does not say why, and most often it is a backup that root has restored.
+#[test]
+fn a_database_that_cannot_be_opened_tells_who_must_own_it() {
+    let (_dir, data_dir) = data_dir();
+    // Not even root can open this one.
+    fs::create_dir_all(data_dir.join("gosentra.db")).unwrap();
+    let stderr = fail(gosentra(&data_dir, ["token", "create"]), 1);
+    assert!(stderr.contains("unable to open database file"), "{stderr}");
+    let hint = format!("chown gosentra: {}/gosentra.db", data_dir.display());
+    assert!(stderr.contains(&hint), "{stderr}");
+}
+
 #[tokio::test]
 async fn agent_list_shows_status_and_last_contact() {
     let (_dir, data_dir) = data_dir();

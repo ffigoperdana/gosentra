@@ -69,7 +69,9 @@ fn describe() {
     for (name, meaning) in [
         (
             "gosentra_vlogs_up",
-            "Whether VictoriaLogs answered the last request",
+            "Whether VictoriaLogs answered the last request to store lines. Without lines there \
+             is no request: it is 0 after the start until lines come in, and stays 1 if \
+             VictoriaLogs stops while none do",
         ),
         ("gosentra_agents", "Enrolled agents, by status"),
         (

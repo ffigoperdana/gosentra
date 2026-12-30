@@ -313,10 +313,15 @@ impl DataDir {
     /// Opens the database, creating it and the directory if needed.
     pub async fn open_store(&self) -> Result<Store, Box<dyn Error>> {
         create_private_dir(&self.data_dir)?;
-        let database = self.database();
-        let store = Store::open(&database)
-            .await
-            .map_err(|err| format!("opening {}: {err}", database.display()))?;
+        let path = self.database();
+        let store = Store::open(&path).await.map_err(|err| {
+            let path = path.display();
+            // SQLite does not tell a wrong owner from other causes.
+            format!(
+                "opening {path}: {err} (the file must belong to the user that runs \
+                 gosentra; if root has restored it: chown gosentra: {path})"
+            )
+        })?;
         Ok(store)
     }
 
