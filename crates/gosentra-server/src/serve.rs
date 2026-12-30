@@ -393,6 +393,21 @@ mod tests {
         }
     }
 
+    /// Only a failure makes systemd start the service again.
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_ends_before_the_signal_is_a_failure() {
+        let mut run = Run::new();
+        run.tasks.all.spawn(ready(()));
+        let shutdown = run.tasks.shutdown.clone();
+        run.tasks
+            .all
+            .spawn(async move { shutdown.cancelled().await });
+        let err = run.supervise(pending()).await.unwrap_err();
+        assert_eq!(err, "a server task ended unexpectedly");
+        assert!(run.elapsed() < 0.1, "{}", run.elapsed());
+        assert_eq!(logged("a server task ended by itself").len(), 1);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_panic_that_loses_lines_says_so() {
         let mut run = Run::new();

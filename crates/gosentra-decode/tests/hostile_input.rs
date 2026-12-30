@@ -37,7 +37,8 @@ const LINES: [&str; 5] = [
 
 /// The same for decoders that report no status. `Invalid user` is left out: it is
 /// also read without a port, as OpenSSH 6.6 writes it, so a cut in the address
-/// can leave another one. sshd limits names, so its own cut never falls there.
+/// can leave another one. The cut that sshd makes can fall there too, but only so
+/// far back that the address does not count.
 const LINES_WITHOUT_STATUS: [&str; 8] = [
     r#"2026/12/29 10:00:00 [error] 12#12: *5 open() "/srv/x" failed (2: No such file or directory), client: 203.0.113.7, server: a, request: "GET /x HTTP/1.1", upstream: "http://a/", host: "a", referrer: "https://a/""#,
     "[2026-12-29T10:00:00+07:00] production.ERROR: boom\n#0 a.php(1)",
@@ -492,6 +493,7 @@ proptest! {
         }
     }
 }
+
 /// Agents cut lines that are too long. A number or address that lost its end
 /// is another number or address.
 #[test]
