@@ -22,7 +22,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::directory::AgentDirectory;
 use crate::dump::FrameDump;
-use crate::limits::{LogLimits, Slots, refuse_connection};
+use crate::limits::{Slots, refuse_connection};
 use crate::queue::{EventQueue, IngestEvent, QueueLimits, QueueUsage};
 use crate::session::{Outbound, Service, Session, SessionError};
 
@@ -101,7 +101,7 @@ impl Remoted {
                 idle_timeout: cfg.idle_timeout,
                 probe_rsync_no_data: cfg.probe_rsync_no_data,
                 dump,
-                logs: LogLimits::default(),
+                logs: Arc::default(),
                 dropped: AtomicU64::new(0),
             }),
         };

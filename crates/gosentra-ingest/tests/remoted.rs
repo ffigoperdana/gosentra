@@ -1871,6 +1871,73 @@ async fn lines_about_one_offline_agent_are_limited() {
     assert_eq!(lines("agent session ended", "002"), 1, "{log}");
 }
 
+/// As with a full disk: no agent gets its ack then, and all of them try again
+/// every 10 seconds.
+#[tokio::test]
+async fn errors_of_a_failing_store_are_limited_over_all_agents() {
+    let (log, _guard) = capture_log();
+    let server = start().await;
+    let other = (server.directory.enroll("web02").await, AgentCounters::new());
+    server.directory.store.close().await;
+    for _ in 0..8 {
+        server.assert_refused().await;
+        let (key, counters) = other.clone();
+        let mut agent = FakeAgent::connect(server.addr, key, counters).await;
+        agent.send(STARTUP).await;
+        assert_eq!(agent.recv_raw().await, None);
+    }
+    server.wait_until_offline().await;
+    let errors = || {
+        let log = log();
+        let errors = log.lines().filter(|line| line.contains("ERROR"));
+        errors.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(errors().len(), 10, "{:#?}", errors());
+
+    let_time_pass(Duration::from_secs(60)).await;
+    server.assert_refused().await;
+    // Each connection fails twice: at the look for a counter reset, and at the
+    // counter for the ack.
+    let next = &errors()[10];
+    assert!(next.contains("suppressed=22"), "{next}");
+}
+
+#[tokio::test]
+async fn warnings_about_an_agent_that_does_not_read_are_limited() {
+    let (log, _guard) = capture_log();
+    let server = start().await;
+    // Nothing is written meanwhile, because this does not wait.
+    let fill = |id: &str| while server.handle.send(id, vec![b'a'; MAX_PAYLOAD]).is_ok() {};
+    for _ in 0..12 {
+        let agent = server.start_agent().await;
+        fill("001");
+        server.go_offline(agent).await;
+    }
+    // Another agent is not silenced by that.
+    let mut other = server.connect_as_new("web02").await;
+    other.send(STARTUP).await;
+    assert_eq!(other.recv().await.as_deref(), Some(ACK));
+    fill("002");
+    server.go_offline(other).await;
+    let warnings = |id: &str| {
+        let id = format!("agent_id=\"{id}\"");
+        let log = log();
+        let found = log.lines().filter(|line| line.contains(&id));
+        found
+            .filter(|line| line.contains("does not read its messages"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(warnings("001").len(), 10, "{}", log());
+    assert_eq!(warnings("002").len(), 1, "{}", log());
+
+    let_time_pass(Duration::from_secs(60)).await;
+    let _agent = server.start_agent().await;
+    fill("001");
+    let next = &warnings("001")[10];
+    assert!(next.contains("suppressed=2"), "{next}");
+}
+
 /// The warnings about messages skipped in a session are limited per agent, and
 /// apart from those that may ask the operator to act.
 #[tokio::test]

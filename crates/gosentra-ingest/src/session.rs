@@ -196,7 +196,11 @@ impl SessionError {
                     );
                 }
             }
-            Self::Store(_) => tracing::error!(%peer, error = ?self, "closing agent connection"),
+            Self::Store(_) => {
+                if let Some(suppressed) = logs.store_failed.allow() {
+                    tracing::error!(%peer, error = ?self, suppressed, "closing agent connection");
+                }
+            }
             _ => {
                 let kind = if self.is_unopened_message() {
                     &logs.bad_message
@@ -348,7 +352,13 @@ impl Session {
         // The payload is at most 64 KiB.
         let cost = (len + OUTBOUND_OVERHEAD) as u32;
         let Ok(room) = self.outbound_room.clone().try_acquire_many_owned(cost) else {
-            tracing::warn!(agent_id = ?self.agent.id, "agent does not read its messages, closing");
+            if let Some(suppressed) = self.agent.logs.send_failed.allow() {
+                tracing::warn!(
+                    agent_id = ?self.agent.id,
+                    suppressed,
+                    "agent does not read its messages, closing"
+                );
+            }
             self.stop.cancel();
             return false;
         };
@@ -394,7 +404,7 @@ pub(crate) struct Service {
     pub(crate) idle_timeout: Duration,
     pub(crate) probe_rsync_no_data: bool,
     pub(crate) dump: Option<FrameDump>,
-    pub(crate) logs: LogLimits,
+    pub(crate) logs: Arc<LogLimits>,
     /// All lost events that were counted.
     pub(crate) dropped: AtomicU64,
 }
@@ -452,8 +462,8 @@ impl Service {
         if let Some(suppressed) = agent.logs.connected.allow() {
             tracing::info!(%peer, agent_id = ?agent.id, suppressed, "agent connected");
         }
-        let writer = run_writer(writer, queued, self.agents.clone(), session.clone());
-        let writer = tokio::spawn(writer);
+        let (agents, logs) = (self.agents.clone(), self.logs.clone());
+        let writer = tokio::spawn(run_writer(writer, queued, agents, session.clone(), logs));
         // Not before the session is registered, because until then a replay of
         // its first message could still displace it.
         if counter == First::Accepted {
@@ -585,11 +595,16 @@ impl Service {
                 "the requested counter reset was not needed and is withdrawn"
             ),
             Ok(false) => {}
-            Err(err) => tracing::error!(
-                agent_name = ?agent.name,
-                error = ?err,
-                "looking for a requested counter reset failed"
-            ),
+            Err(err) => {
+                if let Some(suppressed) = self.logs.store_failed.allow() {
+                    tracing::error!(
+                        agent_name = ?agent.name,
+                        error = ?err,
+                        suppressed,
+                        "looking for a requested counter reset failed"
+                    );
+                }
+            }
         }
     }
 
@@ -915,6 +930,7 @@ async fn run_writer(
     queued: mpsc::UnboundedReceiver<Queued>,
     agents: Arc<AgentDirectory>,
     session: Arc<Session>,
+    logs: Arc<LogLimits>,
 ) -> Option<io::Error> {
     let _stop_on_exit = session.stop.clone().drop_guard();
     let agent = &session.agent;
@@ -925,10 +941,16 @@ async fn run_writer(
         Some(Err(SessionError::Io(err))) if err.kind() == ErrorKind::BrokenPipe => {}
         Some(Err(SessionError::Io(err))) => return Some(err),
         Some(Err(SessionError::Store(err))) => {
-            tracing::error!(agent_id = ?agent.id, error = ?err, "closing agent connection");
+            if let Some(suppressed) = logs.store_failed.allow() {
+                let agent_id = &agent.id;
+                tracing::error!(?agent_id, error = ?err, suppressed, "closing agent connection");
+            }
         }
         Some(Err(err)) => {
-            tracing::warn!(agent_id = ?agent.id, error = ?err, "closing agent connection");
+            if let Some(suppressed) = agent.logs.send_failed.allow() {
+                let agent_id = &agent.id;
+                tracing::warn!(?agent_id, error = ?err, suppressed, "closing agent connection");
+            }
         }
         Some(Ok(())) | None => {}
     }
@@ -1114,11 +1136,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let _client = TcpStream::connect(addr).await.unwrap();
         let (_reader, writer) = listener.accept().await.unwrap().0.into_split();
-        let (session, queued) = Session::new(agent, peer(1), &CancellationToken::new());
+        let (session, queued) = Session::new(agent.clone(), peer(1), &CancellationToken::new());
         assert!(session.send(Outbound::Message(vec![b'a'; MAX_PAYLOAD + 1])));
 
-        let writer = run_writer(writer, queued, agents, session.clone());
+        while agent.logs.send_failed.allow().is_some() {}
+        let writer = run_writer(writer, queued, agents, session.clone(), Arc::default());
         timeout(Duration::from_secs(5), writer).await.unwrap();
         assert!(session.stop.is_cancelled());
+        // The warning about it was held back, after the call above that was.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(agent.logs.send_failed.allow(), Some(2));
     }
 }

@@ -129,14 +129,17 @@ impl LogLimiter {
     }
 }
 
-/// The warnings that a peer can cause as often as it likes, each kind limited on
-/// its own.
+/// The warnings and errors that peers can cause as often as they like, each kind
+/// limited on its own.
 #[derive(Default)]
 pub(crate) struct LogLimits {
     pub(crate) bad_connection: LogLimiter,
     pub(crate) bad_message: LogLimiter,
     pub(crate) refused_enrollment: LogLimiter,
     pub(crate) refused_counter: LogLimiter,
+    /// Not caused by one agent: if the state database fails, for example because
+    /// the disk is full, it does so for each connection of all of them.
+    pub(crate) store_failed: LogLimiter,
 }
 
 /// The lines about one agent that it, or whoever replays what it has sent, can
@@ -148,6 +151,8 @@ pub(crate) struct AgentLogs {
     pub(crate) session_ended: LogLimiter,
     pub(crate) connection_failed: LogLimiter,
     pub(crate) rolled_back: LogLimiter,
+    /// Something could not be sent to the agent, which ends the connection.
+    pub(crate) send_failed: LogLimiter,
     pub(crate) skipped_replay: LogLimiter,
 }
 
