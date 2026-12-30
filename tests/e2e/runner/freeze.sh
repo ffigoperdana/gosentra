@@ -4,7 +4,7 @@
 source "${BASH_SOURCE[0]%/*}/lib.sh"
 
 wait_for_agent
-connections=$(agent_connections)
+tolerate_since=$(agent_disconnects)
 
 # Goes on for 5 seconds after the pause.
 write_lines freeze 850 10 &
@@ -16,9 +16,10 @@ host unpause gosentra
 wait "$writer"
 check_lines 120 freeze
 # Otherwise this would not have been a test of the connection that is replaced.
-(($(agent_connections) > connections)) || fail "the agent has not connected again"
-pass "agent connected again"
+agent_has_given_up || fail "the agent has not given up its connection"
+pass "agent has given up its connection and connected again"
 
+tolerate_since=$(agent_disconnects)
 write_lines restart 300 10 &
 writer=$!
 wait_for 30 "first lines stored" is_stored restart

@@ -4,10 +4,18 @@
 #
 # docker writes its progress to stderr, so only $LASTEXITCODE tells whether a
 # command failed.
-param(
-    [ValidateSet('base', 'outage', 'freeze', 'offline')]
-    [string[]]$Scenario = @('base', 'outage', 'freeze', 'offline')
-)
+param([string[]]$Scenario)
+
+$all = 'base', 'outage', 'backpressure', 'freeze', 'offline'
+# `powershell -File` passes a list as one word.
+$Scenario = @($Scenario -split ',' | ForEach-Object { $_.Trim() } |
+        Where-Object { $_ } | Select-Object -Unique)
+if (-not $Scenario) { $Scenario = $all }
+$unknown = $Scenario | Where-Object { $_ -notin $all }
+if ($unknown) {
+    Write-Host "e2e: no such scenario: $($unknown -join ', '). There are: $($all -join ', ')"
+    exit 1
+}
 
 $root = Split-Path -Parent $PSScriptRoot
 $composeFile = Join-Path $root 'tests\e2e\compose.yml'
@@ -33,7 +41,7 @@ $runScenario = {
     # -p, because COMPOSE_PROJECT_NAME would override the project.
     $compose = 'compose', '-p', "gosentra-e2e-$Name", '-f', $ComposeFile
     $env:E2E_SCENARIO = $Name
-    $env:GOSENTRA_EVENT_QUEUE_BYTES = if ($Name -eq 'outage') { '131072' }
+    $env:GOSENTRA_EVENT_QUEUE_BYTES = if ($Name -eq 'backpressure') { '131072' }
     $env:GOSENTRA_AGENT_IDLE_TIMEOUT = if ($Name -eq 'offline') { '30' }
 
     # Returns what docker prints on either stream. PowerShell makes error records

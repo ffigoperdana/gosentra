@@ -13,6 +13,10 @@ agent_name=e2e-agent
 nginx_log=/var/log/test/nginx-access.log
 srcip=203.0.113.7
 out=/out
+# How often the agent has given up its connection before a scenario makes it do
+# so. From then on, check_lines tolerates what the agent itself loses with a
+# connection. Empty: no line may be missing.
+tolerate_since=
 
 fail() {
     echo "FAIL $* (at ${SECONDS}s)" >&2
@@ -23,17 +27,22 @@ pass() {
     echo "PASS $* (at ${SECONDS}s)"
 }
 
+# wait_until <seconds> <command...>
+# Fails if the command does not succeed in time.
+wait_until() {
+    local deadline=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        ((SECONDS < deadline)) || return 1
+        sleep 1
+    done
+}
+
 # wait_for <seconds> <description> <command...>
 wait_for() {
     local seconds=$1 description=$2
-    local deadline=$((SECONDS + seconds))
     shift 2
-    until "$@"; do
-        if ((SECONDS >= deadline)); then
-            fail "not within ${seconds}s: $description"
-        fi
-        sleep 1
-    done
+    wait_until "$seconds" "$@" || fail "not within ${seconds}s: $description"
 }
 
 # Succeeds if the jq filter $1 prints `true` for the input. The exit status of
@@ -137,28 +146,99 @@ ranges() {
 # check_lines <seconds> <prefix>
 # Compares the numbers that were written with those in VictoriaLogs.
 check_lines() {
-    local seconds=$1 prefix=$2 written missing unknown stored
+    local seconds=$1 prefix=$2 written distinct stored unknown missing
     written=$(wc -l < "$out/$prefix.written")
-    if ! (wait_for "$seconds" "all $written lines of $prefix stored" all_stored "$prefix"); then
-        missing=$(wc -l < "$out/$prefix.missing")
-        fail "$missing of $written lines of $prefix are missing: $(ranges < "$out/$prefix.missing")"
-    fi
+    wait_until "$seconds" all_stored "$prefix" || echo "waited ${seconds}s for all lines of $prefix"
+    distinct=$(wc -l < "$out/$prefix.stored")
+    stored=$(vlogs_numbers "$prefix" | wc -l)
+    echo "$written lines of $prefix written, $distinct stored, $((stored - distinct)) more than once"
     unknown=$(comm -13 "$out/$prefix.written" "$out/$prefix.stored" | ranges)
     [[ -z $unknown ]] || fail "lines of $prefix were stored but not written: $unknown"
-    stored=$(vlogs_numbers "$prefix" | wc -l)
-    pass "$written lines of $prefix written and stored, $((stored - written)) more than once"
+    missing=$(wc -l < "$out/$prefix.missing")
+    if ((missing > 0)); then
+        [[ -n $tolerate_since ]] && is_lost_by_agent "$prefix" \
+            || fail "$missing of $written lines of $prefix are missing: $(ranges < "$out/$prefix.missing")"
+    fi
+    pass "lines of $prefix stored"
+}
+
+# How often the agent has given up its connection, by its own log.
+agent_disconnects() {
+    grep -c 'Setting lock' /ossec-logs/ossec.log || true
+}
+
+agent_has_given_up() {
+    (($(agent_disconnects) > tolerate_since))
+}
+
+# is_lost_by_agent <prefix>
+# Whether the missing lines can be those that the agent loses when it gives up a
+# connection, see section 7 of docs/protocol/wazuh-4.14.md: the one that it is
+# just sending, or two if gosentra has got a part of a message. That gosentra
+# has read everything else, check_metrics ensures.
+is_lost_by_agent() {
+    local missing=$out/$1.missing disconnects truncated longest=1 range
+    disconnects=$(($(agent_disconnects) - tolerate_since))
+    truncated=$(curl -fsS --max-time 5 "$api/metrics" | dropped_events truncated) || return
+    if ((truncated > 0)); then
+        longest=2
+    fi
+    (($(wc -l < "$missing") <= disconnects + truncated)) || return
+    for range in $(ranges < "$missing"); do
+        # Of a single line, both ends are the same.
+        ((10#${range#*-} - 10#${range%-*} < longest)) || return
+    done
+    for range in $(ranges < "$missing"); do
+        echo "NOTE $range of $1 is missing, lost by the agent when it gave up a connection" \
+            "(disconnects: $disconnects, of these within a message: $truncated)"
+    done
+}
+
+# dropped_events <reason>
+# The value of this counter in the metrics on stdin.
+dropped_events() {
+    awk -v name="gosentra_events_dropped_total{reason=\"$1\"}" \
+        '$1 == name { value = $2 } END { if (value == "") exit 1; print value }'
 }
 
 # check_metrics <name>
 # Prints and saves what the running gosentra has counted. No line may be lost.
 check_metrics() {
-    local file=$out/metrics-$1.txt dropped
+    local file=$out/metrics-$1.txt dropped tolerated=0
     curl -fsS --max-time 5 "$api/metrics" > "$file"
     grep -E '^gosentra_events_(received|dropped)_total' "$file"
     awk '$1 == "gosentra_cgroup_memory_peak_bytes" { printf "memory peak %.1f MiB\n", $2 / 1048576 }' "$file"
     # Without a single counter, nobody would have counted.
     dropped=$(awk '/^gosentra_events_dropped_total/ { n++; sum += $2 } END { print n ? sum : "unknown" }' "$file")
-    [[ $dropped == 0 ]] || fail "lines dropped by gosentra: $dropped"
+    if [[ -n $tolerate_since ]]; then
+        # What this stands for, check_lines has examined.
+        tolerated=$(dropped_events truncated < "$file")
+    fi
+    [[ $dropped == "$tolerated" ]] || fail "lines dropped by gosentra: $dropped"
+}
+
+# start_outage <prefix> <per second> <seconds>
+# Stops VictoriaLogs while lines are written for this long.
+start_outage() {
+    outage_prefix=$1
+    write_lines "$1" $(($2 * $3)) "$2" &
+    writer=$!
+    wait_for 30 "first lines stored" is_stored "$1"
+    host stop victoria-logs
+    stopped=$SECONDS
+}
+
+# Starts VictoriaLogs again, not before it was down for 75 seconds. Within 120
+# seconds, all lines have to be there.
+end_outage() {
+    local left=$((stopped + 75 - SECONDS)) started
+    if ((left > 0)); then
+        sleep "$left"
+    fi
+    host start victoria-logs
+    started=$SECONDS
+    wait "$writer"
+    check_lines $((started + 120 - SECONDS)) "$outage_prefix"
 }
 
 # Saves the log of gosentra, over all its starts.
