@@ -84,8 +84,9 @@ count() {
     echo "missing=$(wc -l < "$dir/missing")"
     echo "missing_numbers=$(ranges < "$dir/missing")"
     echo "unknown=$(comm -13 "$dir/sent" "$dir/unique" | wc -l)"
-    # Every line has one of these fields if its decoder could read it.
-    echo "undecoded=$(rows '!url:* !level:*')"
+    # Every line that loadgen makes up has these fields.
+    echo "undecoded=$(rows '!(source:in(nginx, bunkerweb) url:* src_ip:* status_code:*)
+        !(source:=laravel level:*)')"
     echo "with_country=$(rows '"geo.country":*')"
     curl -fsS --max-time 60 "$logs" --data-urlencode 'query=_time:1d | stats by (source) count() as n' \
         | jq -r '"source_\(.source)=\(.n)"' | sort

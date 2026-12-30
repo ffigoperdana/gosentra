@@ -80,9 +80,24 @@ impl Schedule {
         self.next += u64::from(self.load.agents);
     }
 
+    /// How many lines are due at this time and not sent.
+    pub fn waiting(&self, now: Instant) -> u64 {
+        let Some(elapsed) = now.checked_duration_since(self.start) else {
+            return 0;
+        };
+        // The other way round than in `next`, which rounds down.
+        let last = (elapsed.as_nanos() + 1) * u128::from(self.load.rate);
+        self.up_to(last.div_ceil(1_000_000_000) as u64)
+    }
+
     /// How many lines are left.
     pub fn left(&self) -> u64 {
-        let after = (self.load.lines() + 1).saturating_sub(self.next);
+        self.up_to(self.load.lines())
+    }
+
+    /// How many lines are left up to this number.
+    fn up_to(&self, last: u64) -> u64 {
+        let after = (last.min(self.load.lines()) + 1).saturating_sub(self.next);
         after.div_ceil(u64::from(self.load.agents))
     }
 }
@@ -139,6 +154,28 @@ mod tests {
         assert_eq!(schedule.next(), None);
         // More agents than lines.
         assert_eq!(load(3, 1, 1).schedule(2, Instant::now()).left(), 0);
+    }
+
+    #[test]
+    fn waiting_lines_are_those_that_are_due() {
+        let start = Instant::now();
+        // Its lines are due every 23.3 milliseconds, the first after 20.
+        let mut schedule = load(7, 300, 1).schedule(6, start);
+        let all = all_due(load(7, 300, 1).schedule(6, start));
+        for sent in 0..=all.len() {
+            for millis in 0..1100 {
+                let now = start + Duration::from_millis(millis);
+                let due = all.iter().filter(|due| due.at <= now).count();
+                let waiting = due.saturating_sub(sent) as u64;
+                assert_eq!(schedule.waiting(now), waiting, "{sent} sent, {millis} ms");
+            }
+            schedule.sent();
+        }
+        // To the nanosecond, although the time of a line is rounded.
+        let schedule = load(1, 3, 1).schedule(0, start);
+        let second = all_due(load(1, 3, 1).schedule(0, start))[1].at;
+        assert_eq!(schedule.waiting(second - Duration::from_nanos(1)), 1);
+        assert_eq!(schedule.waiting(second), 2);
     }
 
     #[test]

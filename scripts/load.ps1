@@ -1,7 +1,9 @@
 # Measures gosentra under load: simulated agents send lines at a steady rate to
 # gosentra and VictoriaLogs, which have the CPUs and the memory that they are to
 # get on the server. Exits 0 only if every check at the end passes, the most
-# important of which is that no line is lost.
+# important of which is that gosentra loses no line. How many lines real agents
+# would lose is another question: the simulated ones keep all that they cannot
+# send, see tests/loadgen/src/agent.rs.
 #
 # -Outage stops VictoriaLogs for a minute in the middle. What a run leaves behind
 # is in tests/load/.out/.
@@ -185,10 +187,25 @@ $runLoad = {
     if ($output[-1] -cnotmatch '^sent=(\d+)$') { throw "loadgen ended with exit code $exitCode and no result" }
     $sent = [int64]$Matches[1]
     $load = Read-Values $output
-    $count = Read-Values (Invoke-Tools count $sent 60)
+    foreach ($name in 'is_rate_kept', 'longest_delay', 'largest_backlog') {
+        if (-not $load.ContainsKey($name)) { throw "loadgen has not printed $name" }
+    }
+    # If the generator gave up, each agent got to another number, and lines that
+    # were on their way ended with it. So there is nothing to compare or wait for.
+    $isComplete = $sent -eq $lines
+    $count = Read-Values (Invoke-Tools count $sent $(if ($isComplete) { 60 } else { 5 }))
     $metrics = Get-Metrics
     $dropped = $metrics.gosentra_events_dropped_total
     $peak = $metrics.gosentra_cgroup_memory_peak_bytes
+    # gosentra has this metric only after the first one.
+    $retries = [int]$metrics.gosentra_vlogs_retries_total
+    # The rate alone is an average, which hides a stall that is caught up. Without
+    # an outage a line is some milliseconds late, so a second is a stall. During an
+    # outage agents may be held up all the time, and one that lost its connection
+    # tries again only every 10 seconds. What is later than that was held up by
+    # something else.
+    $delayLimit = 1
+    if ($Outage) { $delayLimit = 10 + ($startedAt - $stoppedAt).TotalSeconds }
     foreach ($name in 'gosentra_events_dropped_total', 'gosentra_cgroup_memory_peak_bytes') {
         if (-not $metrics.ContainsKey($name)) { throw "gosentra has no metric $name" }
     }
@@ -202,7 +219,7 @@ $runLoad = {
     }
     "gosentra: resident memory at most $(Format-MiB $peakRss), lines waiting for VictoriaLogs at most $(Format-MiB $peakQueue)"
     'gosentra: {0} lines received, {1} stored, {2} failed requests to VictoriaLogs' -f $metrics.gosentra_events_received_total,
-    $metrics.gosentra_events_stored_total, [int]$metrics.gosentra_vlogs_retries_total
+    $metrics.gosentra_events_stored_total, $retries
     'dropped by reason: ' + (($metrics.Keys | Where-Object { $_ -clike 'gosentra_events_dropped_total{*' } | Sort-Object |
                 ForEach-Object { "$($_ -creplace '^.*reason="|".*$')=$($metrics[$_])" }) -join ' ')
     'stored by source: ' + (($count.Keys | Where-Object { $_ -clike 'source_*' } | Sort-Object |
@@ -211,20 +228,31 @@ $runLoad = {
         if ($null -eq $caughtUpAfter) { 'VictoriaLogs has not caught up' }
         else { 'VictoriaLogs caught up {0:N0}s after its start' -f $caughtUpAfter }
     }
-    "duplicates: $($count.duplicates), lines with a country from GeoIP: $($count.with_country)"
+    "lines with a country from GeoIP: $($count.with_country)"
 
     '--- checks'
     $checks = @(
         Format-Check ($exitCode -eq '0' -and $load.is_rate_kept -eq 'true') `
             "rate: $($load.rate_reached) lines/s of $Rate, $sent of $lines lines sent"
-        Format-Check ($count.unique -eq $sent -and $count.missing -eq '0' -and $count.unknown -eq '0') `
-            "stored: $($count.unique) unique lines of $sent, $($count.missing) missing, $($count.unknown) unknown"
+        Format-Check ([double]$load.longest_delay -le $delayLimit) `
+            "delay: a line was sent at most $($load.longest_delay)s late, limit $('{0:N0}' -f $delayLimit)s"
+        if ($isComplete) {
+            Format-Check ($count.unique -eq $sent -and $count.missing -eq '0' -and $count.unknown -eq '0') `
+                "stored: $($count.unique) unique lines of $sent, $($count.missing) missing, $($count.unknown) unknown"
+        }
+        else {
+            Format-Check $false "stored: $($count.unique) unique lines, not compared because the generator gave up"
+        }
+        # Without an answer from VictoriaLogs gosentra has to send a batch again,
+        # although it may be stored.
+        $duplicates = "duplicates: $($count.duplicates), $retries failed requests to VictoriaLogs"
+        if ($retries) { "      $duplicates" } else { Format-Check ($count.duplicates -eq '0') $duplicates }
         Format-Check ($dropped -eq 0) "dropped: $dropped"
         Format-Check ($gosentraUsage.OomKills + $vlogsUsage.OomKills -eq 0 -and
             -not ($states -match ' true ') -and -not ($states[-2, -1] -cne 'running false 0')) `
             "out of memory: $($gosentraUsage.OomKills) kills in gosentra, $($vlogsUsage.OomKills) in VictoriaLogs"
         Format-Check ($peak -gt 0 -and $peak -lt 268435456) "memory peak of gosentra: $peak bytes, limit 268435456"
-        # gosentra has this metric only after a failure.
+        # gosentra has this metric, too, only after the first one.
         Format-Check ($count.undecoded -eq '0' -and -not $metrics.gosentra_decode_failures_total) `
             "stored without fields: $($count.undecoded)"
         # A stock agent also disconnects when it is held up for long, so after an
@@ -238,9 +266,10 @@ $runLoad = {
         }
     )
     $checks
-    if ($count.missing -ne '0') { "missing: $($count.missing_numbers)" }
-    if ($sent -ne $lines) {
-        'The generator gave up. What it had sent last can be missing without a fault of gosentra.'
+    if ($isComplete -and $count.missing -ne '0') { "missing: $($count.missing_numbers)" }
+    if ([int64]$load.largest_backlog -gt 1024) {
+        "NOTE  Up to $($load.largest_backlog) lines waited in one agent. A stock agent keeps only 1024 while it is"
+        '      offline, so it could have dropped lines here. The simulated one keeps them all.'
     }
     if ($checks -cmatch '^FAIL') { throw 'a check has failed' }
 }

@@ -91,11 +91,11 @@ async fn run(args: Args) -> Result<bool, Box<dyn Error>> {
     let give_up = start + Duration::from_secs(load.seconds.into()) + GRACE;
     let mut running = Vec::new();
     for (number, (mut agent, connection)) in (0..).zip(agents) {
-        let (open, schedule) = (open.clone(), load.schedule(number, start));
+        let (open, mut schedule) = (open.clone(), load.schedule(number, start));
         running.push(tokio::spawn(async move {
             // What is not sent by then is in the report.
-            let _ = timeout_at(give_up, agent.run(open, connection, schedule)).await;
-            agent.into_report()
+            let _ = timeout_at(give_up, agent.run(open, connection, &mut schedule)).await;
+            agent.into_report(&schedule)
         }));
     }
     let mut reports = Vec::new();
@@ -160,6 +160,8 @@ fn print_result(load: Load, reports: &[Report]) -> bool {
         sum(|report| report.disconnects.len() as u64)
     );
     println!("unsent={}", sum(|report| report.unsent));
+    let largest_backlog = reports.iter().map(|report| report.largest_backlog).max();
+    println!("largest_backlog={}", largest_backlog.unwrap_or_default());
     println!("sent={sent}");
     is_kept
 }

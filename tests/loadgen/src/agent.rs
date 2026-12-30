@@ -1,8 +1,16 @@
 //! One agent and its connection to the server.
 //!
-//! It behaves like a stock agent, see sections 3 and 7 of
-//! `docs/protocol/wazuh-4.14.md`, except that it does not lose the line that it
-//! is just sending when it gives up a connection. It sends that line again.
+//! It connects, sends keepalives and gives up a connection like a stock agent,
+//! see sections 3 and 7 of `docs/protocol/wazuh-4.14.md`. It differs in that it
+//! never loses a line of its own, so that every line that is missing in the end
+//! is one that the server has lost:
+//!
+//! - It keeps all lines that it cannot send yet. A stock agent keeps 1024 while
+//!   it is offline and drops the others. [`Report::largest_backlog`] tells
+//!   whether it could have come to that.
+//! - It sends a line again if the connection ended while it was sending it.
+//! - It sends as fast as it can what has waited. A stock agent sends at most 500
+//!   events per second.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -87,6 +95,8 @@ pub struct Report {
     pub longest_send: Duration,
     /// How late a line was at most.
     pub longest_delay: Duration,
+    /// The most lines that were due at the same time and not sent yet.
+    pub largest_backlog: u64,
 }
 
 /// A connection on which the server has acknowledged the startup.
@@ -208,6 +218,12 @@ impl Sender {
         }
     }
 
+    /// To be called before lines count as sent: the backlog only grows until then.
+    fn note_backlog(&mut self, schedule: &Schedule) {
+        let waiting = schedule.waiting(Instant::now());
+        self.report.largest_backlog = self.report.largest_backlog.max(waiting);
+    }
+
     /// Sends the keepalives and the lines, each at its time. Returns once all
     /// lines are sent and everything is acknowledged.
     async fn send_all(
@@ -242,9 +258,9 @@ impl Sender {
                     let line = line(due.number, OffsetDateTime::now_utc() - due.at.elapsed());
                     let payload = format!("1:{}:{}", line.location, line.text);
                     self.send(stream, payload.as_bytes()).await?;
+                    self.note_backlog(schedule);
                     schedule.sent();
                     self.report.sent += 1;
-                    self.report.unsent = schedule.left();
                     self.report.bytes += line.text.len() as u64;
                     self.report.took = schedule.start().elapsed();
                     self.report.longest_delay = self.report.longest_delay.max(due.at.elapsed());
@@ -347,19 +363,18 @@ impl Agent {
         &mut self,
         open: impl Fn() -> F,
         mut connection: Connection<S>,
-        mut schedule: Schedule,
+        schedule: &mut Schedule,
     ) where
         S: AsyncRead + AsyncWrite,
         F: Future<Output = io::Result<S>>,
     {
-        self.sender.report.unsent = schedule.left();
-        while let Err(reason) = self.serve(&mut connection, &mut schedule).await {
-            self.report_disconnect(reason, &schedule);
+        while let Err(reason) = self.serve(&mut connection, schedule).await {
+            self.report_disconnect(reason, schedule);
             drop(connection);
             connection = self.connect(&open).await;
         }
         if let Err(reason) = self.close(connection).await {
-            self.report_disconnect(reason, &schedule);
+            self.report_disconnect(reason, schedule);
         }
     }
 
@@ -429,8 +444,11 @@ impl Agent {
         closed.unwrap_or(Err(Disconnect::NotClosed))
     }
 
-    pub fn into_report(mut self) -> Report {
+    /// What the agent has done, `schedule` being what is left.
+    pub fn into_report(mut self, schedule: &Schedule) -> Report {
         self.sender.end_send();
+        self.sender.note_backlog(schedule);
+        self.sender.report.unsent = schedule.left();
         self.sender.report
     }
 }
@@ -571,9 +589,9 @@ mod tests {
         let running = tokio::spawn(async move {
             let mut agent = Agent::new(key());
             let connection = agent.connect(&open).await;
-            let schedule = load.schedule(0, Instant::now());
-            let _ = timeout(limit, agent.run(&open, connection, schedule)).await;
-            agent.into_report()
+            let mut schedule = load.schedule(0, Instant::now());
+            let _ = timeout(limit, agent.run(&open, connection, &mut schedule)).await;
+            agent.into_report(&schedule)
         });
         (running, connections)
     }
@@ -626,6 +644,7 @@ mod tests {
         assert_eq!(report.disconnects, []);
         assert_seconds(report.longest_ack_wait, 0);
         assert_seconds(report.longest_delay, 0);
+        assert_eq!(report.largest_backlog, 1);
         assert!(report.bytes > 50 * 100, "{}", report.bytes);
     }
 
@@ -696,6 +715,8 @@ mod tests {
         assert_eq!(report.sent, 600);
         assert_eq!(report.disconnects, [Disconnect::Blocked]);
         assert_seconds(report.longest_send, 30);
+        // The one that got stuck, and what came in 30 seconds.
+        assert_eq!(report.largest_backlog, 301);
     }
 
     #[tokio::test(start_paused = true)]
@@ -724,6 +745,7 @@ mod tests {
         // The pause, but the next line was only due 0.1 seconds later.
         let late = report.longest_delay.as_millis();
         assert!((9_880..9_920).contains(&late), "{late}");
+        assert_eq!(report.largest_backlog, 100);
     }
 
     #[tokio::test(start_paused = true)]
@@ -734,6 +756,8 @@ mod tests {
         let report = running.await.unwrap();
         assert!(report.sent > 0 && report.unsent > 0, "{report:?}");
         assert_eq!(report.sent + report.unsent, 100);
+        // All of them are due by then.
+        assert_eq!(report.largest_backlog, report.unsent);
         // It was still blocked.
         let blocked = report.longest_send.as_secs();
         assert!((17..20).contains(&blocked), "{blocked}");
