@@ -178,7 +178,8 @@ fn a_database_that_cannot_be_opened_tells_who_must_own_it() {
     fs::create_dir_all(data_dir.join("gosentra.db")).unwrap();
     let stderr = fail(gosentra(&data_dir, ["token", "create"]), 1);
     assert!(stderr.contains("unable to open database file"), "{stderr}");
-    let hint = format!("chown gosentra: {}/gosentra.db", data_dir.display());
+    // With the star it covers -wal and -shm, which stop the start just the same.
+    let hint = format!("chown gosentra: {}/gosentra.db*)", data_dir.display());
     assert!(stderr.contains(&hint), "{stderr}");
 }
 

@@ -318,8 +318,8 @@ impl DataDir {
             let path = path.display();
             // SQLite does not tell a wrong owner from other causes.
             format!(
-                "opening {path}: {err} (the file must belong to the user that runs \
-                 gosentra; if root has restored it: chown gosentra: {path})"
+                "opening {path}: {err} (the file, -wal and -shm must belong to the user \
+                 that runs gosentra; if root has restored them: chown gosentra: {path}*)"
             )
         })?;
         Ok(store)
