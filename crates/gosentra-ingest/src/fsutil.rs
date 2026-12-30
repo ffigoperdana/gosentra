@@ -1,8 +1,27 @@
-//! Durable file replacement.
+//! Private files, and their durable replacement.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+/// Creates `path` with mode 0600. Fails if it exists.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Creates the directory `path`, and those above it that are missing, with mode
+/// 0700. An existing one is left as it is.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
 
 /// Replaces `path` with `data` through a synced temporary file, mode 0600.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -15,12 +34,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
         _ => {}
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-
-    let mut file = options.open(&temp)?;
+    let mut file = create_private(&temp)?;
     file.write_all(data)?;
     file.sync_all()?;
     fs::rename(&temp, path)?;

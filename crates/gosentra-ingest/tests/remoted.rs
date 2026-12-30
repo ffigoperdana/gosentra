@@ -1644,6 +1644,26 @@ async fn undecodable_messages_are_not_dumped() {
     assert!(file_names(dir.path()).is_empty());
 }
 
+/// A recorded message can be sent again.
+#[cfg(unix)]
+#[tokio::test]
+async fn dumps_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let (created, existing) = (dir.path().join("a/b"), dir.path().join("c"));
+    fs::create_dir(&existing).unwrap();
+    // The choice of the operator.
+    fs::set_permissions(&existing, fs::Permissions::from_mode(0o750)).unwrap();
+    for (frames, expected) in [(&created, 0o700), (&existing, 0o750)] {
+        let server = start_with(|cfg| cfg.dump_frames_dir = Some(frames.clone())).await;
+        server.start_agent().await;
+        assert_eq!(mode(frames), expected);
+        assert_eq!(mode(&frames.join("001-0001.hex")), 0o600);
+    }
+}
+
 #[tokio::test]
 async fn failing_dump_does_not_end_the_session() {
     let dir = tempfile::tempdir().unwrap();
