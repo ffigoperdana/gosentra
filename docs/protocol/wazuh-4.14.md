@@ -64,7 +64,7 @@ Prefix pada baris `masuk` ditulis opsional, tetapi `gosentra` mewajibkannya (kon
 | Agent memeriksa counter pesan dari manager | tidak, pada konfigurasi bawaan (`remoted.verify_msg_id=0`; fase 1). Counter yang dimulai dari detik unix diterima, juga setelah manager restart |
 | Agent yang counternya mundur tetap mengirim dengan counter lama itu | ya, fase 1: agent dihentikan paksa, `queue/rids` dikembalikan ke salinan lama, lalu dinyalakan lagi |
 
-Counter agent mulai dari `global` 0; `local` naik satu per pesan sampai 9997, lalu `global` naik satu dan `local` mulai lagi dari 1 (fase 1). Keduanya berlanjut saat agent menyambung ulang.
+Counter agent mulai dari `global` 0; `local` naik satu per pesan sampai 9997, lalu `global` naik satu dan `local` mulai lagi dari 1 (fase 1: pada 4 dari 4 agent, dua baris log yang berurutan membawa 9997 dan 1). Keduanya berlanjut saat agent menyambung ulang.
 
 Menurut sumber (dibaca, belum diuji), agent menulis counter itu ke disk tanpa fsync, dan beberapa thread bisa mengirim pesan N+1 sebelum N. Karena itu GoSentra memberi toleransi mundur dan jendela kecil untuk pesan yang tertukar.
 
@@ -249,9 +249,16 @@ Diuji dengan agent 4.14.12-1 dan konfigurasi bawaannya pada 29–30 Desember 202
 |---|---|
 | Tanpa ack selama 60 detik (`time-reconnect`), agent memutus koneksi (`Server unavailable. Setting lock.`), lalu menyambung lagi sendiri. | Server yang macet lebih dari semenit selalu mendapat koneksi baru di samping koneksi lama. Koneksi lama harus dikuras. |
 | Data yang sudah terkirim ke koneksi lama tidak dikirim ulang. Kode fase 0, yang membuang koneksi lama, kehilangan 419 dari 900 baris saat dibekukan 90 detik. | Menutup koneksi lama tanpa mengurasnya membuang baris. |
-| Agent menutup koneksi lama walau isi buffer kirimnya belum sampai. Kernel agent tetap mengirimkannya, **kecuali server menulis ke koneksi itu**: kernel agent membalas dengan reset dan membuang sisanya. Pada 2 dari 36 pembekuan, ack yang terlambat menghilangkan 257 dan 306 baris. | GoSentra baru menjawab sesudah semua kiriman agent terbaca. Bila ack terakhir paling lama 30 detik yang lalu, agent pasti belum menyerah, dan jawaban ditahan paling lama 5 detik; tanpa batas itu, agent yang mengirim 1000 baris per detik tidak pernah mendapat ack. |
+| Agent menutup koneksi lama walau isi buffer kirimnya belum sampai. Kernel agent tetap mengirimkannya, **kecuali server menulis ke koneksi itu**: kernel agent membalas dengan reset dan membuang sisanya. Pada 2 dari 36 pembekuan hilang 257 dan 306 baris. Reset itu sendiri tidak terekam di kedua pembekuan tersebut; penyebabnya disimpulkan dari reproduksi di tingkat sesi, tanpa agent asli: dengan satu keepalive di antaranya hanya 935 dari 4000 baris yang sampai, tanpa keepalive semuanya. | GoSentra baru menjawab sesudah semua kiriman agent terbaca. Pengecualiannya: bila ack terakhir paling lama 26 detik yang lalu, jawaban ditahan paling lama 4 detik. Tanpa itu, agent yang mengirim 1000 baris per detik tidak pernah mendapat ack. Batasnya bukan 30 detik (`agent.send_timeout`), karena agent bisa sudah macet selagi ack itu ditahan. Celah yang tersisa dijelaskan di bawah tabel. |
 | Di Linux, data yang sudah diterima kernel tetap bisa dibaca utuh sesudah peer menutup atau me-reset koneksi, juga sesudah `write` kita gagal (90.000 dari 90.000 byte di tiga skenario). | Kegagalan menulis tidak boleh menghentikan pembacaan. |
 | Sumber: counter keluar ditulis tanpa fsync, dan beberapa thread bisa mengirim pesan N+1 sebelum N. | Lihat bagian 2. |
+
+Jawaban GoSentra masih bisa menghapus baris yang sedang di perjalanan bila antrean event penuh, kiriman agent yang belum terbaca lebih besar dari buffer terima, dan salah satu dari ini terjadi:
+
+- agent dihentikan atau di-restart paling lama 26 detik sesudah ack terakhirnya;
+- keepalive agent sendiri lama menunggu dibaca, sehingga agent sudah macet lebih dari 4 detik sebelum ack-nya ditulis.
+
+`gosentra_events_dropped_total{reason="failed"}` lalu naik satu, berapa pun baris yang hilang, dan log menyebut agent-nya. Bila waktu bolak-balik jaringan di atas sekitar 2 ms, pemeriksaan "semua sudah terbaca" juga bisa meleset; versi pertama ditujukan untuk jaringan privat.
 
 ### Baris yang hilang di sisi agent
 
@@ -260,7 +267,7 @@ Agent bawaan **tidak** menyimpan baris tanpa batas selagi offline. Kesimpulan aw
 | Keadaan | Yang hilang | Jejaknya |
 |---|---|---|
 | Agent offline, atau server lama tidak membaca | logcollector terus membaca file dan hanya menahan 1024 baris (`logcollector.queue_size`, 128 sampai 220000). Selebihnya dibuang. Server mati 80 detik dengan 50 baris per detik: 3277 dari 4750 baris hilang | `Target 'agent' message queue is full (1024). Log lines may be lost.` di `ossec.log`; jumlahnya di `drops` pada `wazuh-logcollector.state`. GoSentra tidak bisa melihatnya |
-| Agent tidak bisa mengirim selama 30 detik (`agent.send_timeout`) karena server tidak membaca | pesan yang baru terkirim sebagian, dan pesan yang menunggu di belakangnya: 1 sampai 2 baris log tiap kali (13 dari 13 kejadian) | `Partial write to server` di `ossec.log`; di GoSentra `gosentra_events_dropped_total{reason="truncated"}` naik satu; counter pesan melompat 4 |
+| Agent tidak bisa mengirim selama 30 detik (`agent.send_timeout`) karena server tidak membaca | pesan yang baru terkirim sebagian, dan pesan yang menunggu di belakangnya: 1 sampai 2 baris log tiap kali (13 dari 13 kejadian) | `Partial write to server` di `ossec.log`; di GoSentra `gosentra_events_dropped_total{reason="truncated"}` naik satu; empat counter pesan tidak pernah sampai (11 dari 11 kejadian yang counternya direkam), jadi tidak semuanya milik baris log |
 | Agent memutus koneksi tepat saat mengirim | satu baris, pada 10 dari 72 pembekuan dengan 20 baris per detik | hanya counter pesan yang melompat satu. `ossec.log` tidak menyebutnya pada tingkat log bawaan, dan GoSentra belum menghitungnya |
 
 Dengan `logcollector.queue_size=100000` di `local_internal_options.conf`, 8 gangguan VictoriaLogs selama 75 detik (50 baris per detik) tidak lagi kehilangan baris karena antrean penuh; yang tersisa hanya 2 baris pada masing-masing dari 3 kejadian `Partial write`.
@@ -295,7 +302,9 @@ Antrean yang kosong tidak memakan memori tambahan. Sesudah pernah penuh, memorin
 | `freeze` | lulus: 850 dari 850 baris dengan `gosentra` dibekukan 75 detik, dan 300 dari 300 dengan `gosentra` di-restart |
 | `offline` | lulus: `disconnected` 37–38 detik sesudah agent dibekukan, `active` lagi 9–10 detik sesudah dilanjutkan; agent dengan counter lama tersambung sendiri dan 50 dari 50 baris sesudahnya sampai |
 
-Hanya `freeze` dan `backpressure` boleh kehilangan baris yang dibuang agent saat memutus koneksi (tabel di atas): paling banyak satu per putus, atau dua bila pesannya terpotong. Skenario mencetaknya sebagai `NOTE`; selebihnya gagal. Dengan 50 baris per detik, `backpressure` kehilangan 969 dari 6000 baris karena antrean 1024 baris agent penuh.
+Run ketiga pada hari yang sama, sesudah batas waktu jawaban diubah menjadi 26 dan 4 detik, juga lulus tanpa baris hilang.
+
+Hanya `freeze` dan `backpressure` boleh kehilangan baris yang dibuang agent saat memutus koneksi (tabel di atas): paling banyak satu per putus, atau dua bila pesannya terpotong. Skenario mencetaknya sebagai `NOTE`; selebihnya gagal, juga bila agent terputus lebih dari sekali atau dengan sebab lain dari yang diuji. Dengan 50 baris per detik, `backpressure` kehilangan 969 dari 6000 baris karena antrean 1024 baris agent penuh.
 
 ## 8. Fakta di sekitar protokol
 
