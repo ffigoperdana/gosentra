@@ -8,66 +8,43 @@ Tanggal: 30 Desember 2026.
 
 Yang belum dibuktikan: semua ini berjalan di Docker Desktop di mesin dev, bukan di CT Proxmox. Uji beban memakai 50 agent **simulasi**; agent asli hanya diuji satu per skenario. Belum ada dashboard, login, alert, atau blokir.
 
-Sebelum dipasang di server, baca bagian berikut. Butir 1 paling penting: selama GoSentra tidak bisa dihubungi, agent bawaan hanya menyimpan 1024 baris log, dan server yang terus-menerus menulis lebih dari 500 baris per detik kehilangan log walau tidak ada gangguan.
+Sebelum dipasang di server, baca bagian berikut. Butir 1 paling penting: agent bawaan membuang baris log bila lebih dari sekitar 1.000 baris datang sekaligus, juga tanpa gangguan apa pun. Satu baris pengaturan di server yang ramai menampung lonjakan sampai sekitar 5.000 baris. Cara memasang dari nol ada di [deploy/agent](../deploy/agent/README.md).
 
 ## Yang perlu kamu ketahui atau putuskan
 
-### 1. Agent membuang baris yang tidak sempat dikirim (perlu keputusan)
+### 1. Agent membuang baris saat log datang terlalu cepat (perlu keputusan)
 
-Di plan tertulis bahwa agent akan "ditahan" bila server penuh, seolah tidak ada yang hilang. Itu salah. Agent bawaan terus membaca file log dan **membuang sendiri** baris yang tidak muat lagi. GoSentra tidak bisa melihatnya. Ada dua batas:
+Di plan tertulis bahwa agent akan "ditahan" bila server penuh, seolah tidak ada yang hilang. Itu salah. Agent bawaan terus membaca file log dan **membuang sendiri** baris yang tidak muat, **juga saat tersambung dan tidak ada gangguan**. Scan atau serangan ke host BunkerWeb adalah lonjakan seperti itu, jadi yang hilang justru baris yang paling ingin kamu lihat. File aslinya di server tetap utuh; yang hilang salinannya di GoSentra.
 
-| Batas bawaan di agent | Kapan menentukan | Pesan di `/var/ossec/logs/ossec.log` |
+| Batas bawaan di agent | Mulai membuang bila | Cara melihatnya |
 |---|---|---|
-| 1024 baris menunggu di pembaca log | agent terputus, atau tersambung tetapi GoSentra lama tidak membaca | `message queue is full (1024). Log lines may be lost.` |
-| 5000 baris menunggu di `client_buffer`, dikirim paling cepat 500 per detik | agent tersambung dan GoSentra membaca | `Agent buffer is full: Events may be lost.` |
+| Pembaca log menahan 1024 baris | lebih dari sekitar 1.000 baris datang sekaligus, atau agent tidak bisa mengirim | **Tidak terlihat di GoSentra.** Lihat `drops` di server itu |
+| `client_buffer` menahan 5000 baris dan mengirim paling cepat 500 per detik | lebih dari 500 baris per detik terus-menerus | Cari `location:="wazuh-agent" "Agent buffer"` di GoSentra |
 
-Jumlah yang dibuang pembaca log ada di `drops`, di `/var/ossec/var/run/wazuh-logcollector.state`.
+Contoh dengan agent asli yang tersambung (diukur): dari 4.000 baris sekaligus hanya 1.491 sampai 1.795 tersimpan. Dengan batas pertama dinaikkan, semuanya tersimpan. Angka lainnya ada di [Agent asli saat log melonjak](#agent-asli-saat-log-melonjak).
 
-**Selama gangguan** pakai angka 1024. Baris mulai hilang kira-kira sesudah:
+**Selama gangguan** batas yang sama berlaku. Kalau `gosentra`, CT-nya, atau jaringannya mati, 1024 baris itu habis dalam 10 detik pada 100 baris per detik (dihitung). Kalau hanya VictoriaLogs yang mati, `gosentra` menahan dulu; lihat [Saat VictoriaLogs mati](#saat-victorialogs-mati).
 
-| Yang mati | Yang menahan baris | Cukup untuk |
-|---|---|---|
-| Hanya VictoriaLogs, beban tersebar di banyak server | antrean 32 MiB di `gosentra`, lalu agent | sekitar 1 menit pada 500 baris per detik dari semua server bersama (diukur) |
-| Hanya VictoriaLogs, satu server yang ramai, misalnya host BunkerWeb | **4 MiB** dari antrean itu, jatah satu agent, lalu agent | sekitar 45 detik pada 100 baris per detik, 9 detik pada 500 baris per detik (dihitung untuk baris 420 byte) |
-| `gosentra`, CT-nya, atau jaringannya | 1024 baris di tiap agent | 100 detik pada 10 baris per detik, 10 detik pada 100 baris per detik (dihitung) |
-
-Hasil ukurnya ada di [Saat VictoriaLogs mati](#saat-victorialogs-mati).
-
-**Tanpa gangguan** pun baris hilang, bila satu server terus-menerus menulis lebih dari 500 baris per detik. Lonjakan singkat masih tertampung. Contoh: pada 1.000 baris per detik, 500 menumpuk tiap detik, jadi `client_buffer` penuh dalam 10 detik. Sesudah itu separuh baris hilang (dihitung, belum diuji dengan agent asli). Angka 500 adalah nilai bawaan di `ossec.conf`; hasil ukurnya cocok, 90.000 baris dalam 200 detik.
-
-Untuk memeriksa satu server, hitung barisnya selama satu menit pada jam ramai. Sebutkan semua file log yang dibaca agent-nya:
+Untuk memeriksa satu server, jalankan ini di sana. `global` dihitung sejak agent start, `interval` sejak semenit terakhir. Angka selain 0 adalah baris yang hilang:
 
 ```
-timeout 60 tail -q -n 0 -F /var/log/bunkerweb/access.log | wc -l
+sudo grep -E '"(global|interval|location|drops)"' /var/ossec/var/run/wazuh-logcollector.state
 ```
 
-Batasnya 30.000.
+Pilihanmu, per server. Sesudah mengubah salah satunya, restart `wazuh-agent`:
 
-Pilihanmu, per server:
-
-- **Biarkan bawaan.** Cukup untuk restart biasa di server yang **sepi**. Dengan agent asli, restart hanya diukur pada 10 baris per detik: 300 dari 300 baris sampai, dan agent menyambung lagi sesudah 10 detik. Pada 100 baris per detik, waktu itu sudah hampir menghabiskan 1024 baris (dihitung). Yang hilang hanya salinan di GoSentra; file aslinya tetap ada di servernya.
-- **Naikkan dua batas sekaligus** di server yang ramai, supaya tahan gangguan yang lebih lama.
-
-  Di `/var/ossec/etc/local_internal_options.conf`:
+- **Server sepi: biarkan bawaan.** Restart biasa pun aman: 300 dari 300 baris sampai pada 10 baris per detik (diukur).
+- **Setiap server yang ramai, mulai dari host BunkerWeb: naikkan antrean pembaca log (dianjurkan).** Di `/var/ossec/etc/local_internal_options.conf`:
 
   ```
   logcollector.queue_size=100000
   ```
 
-  Di `/var/ossec/etc/ossec.conf`, blok `<client_buffer>` sudah berisi `<queue_size>5000</queue_size>`. Ganti nilainya, jangan menambah baris kedua:
-
-  ```xml
-  <queue_size>100000</queue_size>
-  ```
-
-  Lalu restart `wazuh-agent`. **Yang pertama saja tidak menolong:** dari 100.000 baris yang ditahan hanya sekitar 5.300 sampai, karena `client_buffer` membuang selebihnya saat tersambung lagi. Dengan keduanya, 90.000 dari 90.000 baris sampai.
-
-  - *Biaya:* memori di server ber-agent. Pembaca log naik dari sekitar 7 MiB menjadi 27 sampai 47 MiB saat antreannya penuh (diukur dengan baris 100 dan 300 byte; baris yang lebih panjang butuh lebih banyak), dan 250 detik kemudian masih memakai 23 MiB. `wazuh-agentd` mencapai 21 MiB.
-  - *Risiko:* koneksi yang sesekali putus. Selagi agent mengirim simpanannya tanpa jeda, GoSentra bisa terlambat membaca tanda hidupnya (keepalive) dan tidak menjawab. Sesudah 60 detik agent memutus koneksi lalu menyambung lagi, dan tiap kali bisa kehilangan satu atau dua baris. Pada satu-satunya pengukuran semua baris sampai. Lihat juga [Status dan koneksi](#batas-yang-diketahui).
-  - *Jangan di semua server sekaligus:* 50 agent yang bersamaan mengirim simpanannya, masing-masing 500 baris per detik, melebihi kemampuan GoSentra, sekitar 10.000 baris per detik dari semua server bersama (diukur).
-- **Longgarkan juga lajunya**, hanya di server yang terus-menerus di atas 500 baris per detik. Menaikkan `<queue_size>` saja hanya menunda hilangnya. Di blok yang sama, ganti nilai `<events_per_second>`. Paling tinggi 1000; di atas itu agent tidak mau start. Kalau masih kurang, matikan batasnya dengan mengganti `<disabled>no</disabled>` menjadi `<disabled>yes</disabled>`: 90.000 baris lalu sampai dalam 50 detik, sekitar 1.800 per detik.
-
-  Bebannya pindah ke GoSentra: server ini memakai lebih banyak dari 10.000 baris per detik yang dibagi semua server, dan jatah 4 MiB-nya penuh dalam sekitar 4 detik pada 1.000 baris per detik bila VictoriaLogs mati (dihitung). Risiko koneksi putus di atas juga berlaku, dan bukan hanya sesudah gangguan.
+  Ini cukup untuk lonjakan sampai sekitar 5.000 baris, dan kehilangan di atas itu terlihat di GoSentra. Biayanya memori, hanya saat antreannya terisi: pembaca log naik dari 7 MiB menjadi 27 sampai 47 MiB (diukur dengan baris 100 dan 300 byte).
+- **Tahan juga lonjakan yang lebih besar dan gangguan yang lebih lama.** Untuk ini pengaturan di atas saja tidak cukup: dari 100.000 baris yang ditahan selama gangguan hanya sekitar 5.300 sampai. Ganti juga `<queue_size>5000</queue_size>` di blok `<client_buffer>` pada `/var/ossec/etc/ossec.conf` menjadi `<queue_size>100000</queue_size>`. Dengan keduanya, 90.000 dari 90.000 baris sampai.
+  - *Risiko:* selagi agent mengirim simpanannya, koneksi bisa sesekali putus dan menyambung lagi, dan tiap kali bisa hilang satu atau dua baris. Lihat [Status dan koneksi](#batas-yang-diketahui).
+  - *Jangan di semua server:* 50 agent yang bersamaan mengirim simpanannya melebihi kemampuan GoSentra, sekitar 10.000 baris per detik dari semua server bersama (diukur).
+- **Longgarkan lajunya**, hanya di server yang terus-menerus di atas 500 baris per detik; antrean sebesar apa pun lalu tetap penuh. Di blok yang sama, naikkan `<events_per_second>`, paling tinggi 1000 (di atas itu agent tidak mau start). Kalau masih kurang, ganti `<disabled>no</disabled>` menjadi `<disabled>yes</disabled>`: sekitar 1.800 baris per detik (diukur). Server ini lalu memakai porsi lebih besar dari kemampuan sekitar 10.000 baris per detik yang dibagi semua server, dan risiko koneksi putus di atas selalu berlaku.
 
 ### 2. Periksa apakah FortiGate mengganti IP sumber
 
@@ -89,13 +66,13 @@ Agent baru menemukan file baru (misalnya `laravel-2026-12-30.log`) sampai 64 det
 
 ### 6. Token pendaftaran habis walau pendaftarannya gagal di tengah jalan
 
-Kalau koneksi putus sesudah token diterima, token itu sudah terpakai. Buat token baru; bila nama agent sudah terdaftar, pakai `sudo -u gosentra gosentra token create --data-dir /var/lib/gosentra --agent-name <nama>`.
+Kalau koneksi putus sesudah token diterima, token itu sudah terpakai. Buat token baru dan isikan lagi seperti di [langkah 3](../deploy/agent/README.md#3-beri-token). Bila nama agent sudah terdaftar, ikuti [Beri key baru](../deploy/agent/README.md#beri-key-baru).
 
 ### 7. Sesudah memulihkan snapshot VM, buat key baru
 
 Server yang dipulihkan dari snapshot lama ditolak GoSentra bila hitungan pesannya mundur lebih dari 20.000, karena tampak seperti rekaman yang diputar ulang. Ada dua jalan keluar:
 
-- **Dianjurkan:** daftarkan ulang dengan key baru, `sudo -u gosentra gosentra token create --data-dir /var/lib/gosentra --agent-name <nama>`.
+- **Dianjurkan:** ikuti [Beri key baru](../deploy/agent/README.md#beri-key-baru). Membuat token saja tidak cukup: selama key lama masih ada di server itu, agent terus memakainya. Langkah yang sama berlaku bila key bocor.
 - `sudo -u gosentra gosentra agent reset-counter --data-dir /var/lib/gosentra <nama>` lebih cepat, tetapi selama izin itu berlaku orang yang pernah merekam lalu lintas agent bisa memutarnya ulang. Pakai hanya bila lalu lintasnya pasti tidak pernah terekam.
 
 ### 8. Server Alpine: login SSH di log bisa dipalsukan
@@ -104,7 +81,16 @@ Syslog bawaan BusyBox (Alpine) memotong baris di 256 byte, sehingga alamat di ba
 
 ### 9. Simpan salinan master key, terpisah dari backup database
 
-`/etc/gosentra/master.key` mengenkripsi key semua agent. Kalau hilang, semua agent harus didaftarkan ulang. Kalau disimpan bersama backup database, siapa pun yang mendapat backup itu bisa menyamar sebagai agent.
+`/etc/gosentra/master.key` mengenkripsi key semua agent. Kalau disimpan bersama backup database, siapa pun yang mendapat backup itu bisa menyamar sebagai agent.
+
+Kalau hilang, semua agent harus didaftarkan ulang, dan `gosentra` menolak master key baru selama database lama masih ada (`the master key does not belong to this database`). Jalan keluarnya, dicoba sekali di container: buat master key baru seperti di komentar [gosentra.service](../deploy/systemd/gosentra.service), pindahkan database lama, lalu [beri setiap agent key baru](../deploy/agent/README.md#beri-key-baru). Log yang sudah tersimpan tidak terpengaruh.
+
+```
+sudo systemctl stop gosentra
+sudo mkdir -m 0700 /root/gosentra-lama
+sudo sh -c 'mv /var/lib/gosentra/gosentra.db* /root/gosentra-lama/'
+sudo systemctl start gosentra
+```
 
 ## Kriteria fase 1
 
@@ -199,7 +185,37 @@ Cara membacanya:
 - **Jalan yang gagal.** `load.ps1` melaporkan tiga jalan sebagai gagal; ketiganya bukan kriteria. Dua yang terakhir sengaja meminta laju yang tidak tercapai (20.000 dan 25.000). Pada 1 agent dengan 500 per detik, satu baris terpotong karena agent memutus koneksi.
 - **Asal angka.** Kedua jalan 1 agent dengan VictoriaLogs mati dan jalan terakhir memakai commit `ba9a5b8`. Yang lain memakai `93a78ec`. Kode `gosentra` di keduanya sama.
 
+### Agent asli saat log melonjak
+
+Satu agent asli 4.14.12 dengan konfigurasi bawaan, tersambung, GoSentra dan VictoriaLogs berjalan normal. Tiap jalan menambahkan baris nginx bernomor (95 sampai 97 byte) ke satu file log, lalu nomor yang tersimpan di VictoriaLogs dihitung sesudah tidak bertambah selama 8 detik. "Sekaligus" berarti ditulis dalam satu kali tulis; yang per detik ditulis rata tiap 0,1 detik. Semua angka adalah baris yang **tersimpan**:
+
+| Yang ditulis | Bawaan | Hanya `logcollector.queue_size=100000` | Ditambah `client_buffer` 100000 |
+|---|---|---|---|
+| 900 sekaligus | 900 | | |
+| 1.500 sekaligus | 1.123 sampai 1.215 (4 kali) | | |
+| 2.000 sekaligus | 1.268 dan 1.269 | | |
+| 4.000 sekaligus | 1.491 sampai 1.795 (5 kali) | 4.000 (3 kali) | |
+| 5.000 sekaligus | | 5.000 | |
+| 8.000 sekaligus | | 5.027 dan 5.031 | 8.000 |
+| 450 per detik, 10 detik | 4.500 dari 4.500 | | |
+| 600 per detik, 10 detik | 5.730 dari 6.000 | | |
+| 800 per detik, 5 detik | 3.484 dari 4.000 | | |
+| 1.000 per detik, 40 detik | 23.531 dan 23.720 dari 40.000 | 23.517 dari 40.000 | 40.000 dari 40.000 |
+
+- Tanpa keterangan jumlah, angka itu dari satu jalan. Angkanya berasal dari dua pengukuran terpisah, dan keduanya cocok.
+- `drops` tepat: pada delapan lonjakan berturut-turut, 19.400 baris ditulis, 10.482 tersimpan, dan `drops` naik 8.918. `ossec.log` hanya memperingatkan sekali, walau antreannya penuh tujuh kali. Penghitung di GoSentra tetap 0.
+- Yang dibuang `client_buffer` tidak masuk `drops`. Agent melaporkannya sebagai pesan `Agent buffer`, tanpa jumlah.
+- Penyebab yang paling mungkin: pembaca log membaca file tiap 2 detik, jadi baris selama 2 detik masuk ke antrean sekaligus. Ini tidak dibuktikan.
+
 ### Saat VictoriaLogs mati
+
+Dengan agent bawaan, antreannya penuh kira-kira sesudah waktu di bawah ini. Sesudah itu masih ada 1024 baris di tiap agent, lalu baris mulai hilang:
+
+| Yang mati | Yang penuh | Sesudah |
+|---|---|---|
+| Hanya VictoriaLogs, beban tersebar di banyak server | antrean 32 MiB di `gosentra` | sekitar 1 menit pada 500 baris per detik dari semua server bersama (diukur) |
+| Hanya VictoriaLogs, satu server yang ramai | 4 MiB dari antrean itu, jatah satu agent | sekitar 45 detik pada 100 baris per detik, 9 detik pada 500, 4 detik pada 1.000 (dihitung untuk baris 420 byte) |
+| `gosentra`, CT-nya, atau jaringannya | tidak ada penahan di `gosentra` | langsung ke 1024 baris di agent: 100 detik pada 10 baris per detik, 10 detik pada 100 (dihitung) |
 
 Diukur masing-masing sekali, dengan agent simulasi dan VictoriaLogs mati 61 detik (`.\scripts\load.ps1 -Minutes 3 -Outage`; untuk satu agent ditambah `-Agents 1 -Rate 100` atau `-Rate 500`):
 
@@ -215,7 +231,7 @@ Diukur masing-masing sekali, dengan agent simulasi dan VictoriaLogs mati 61 deti
 
 ### Satu agent yang sangat cepat
 
-GoSentra menahan jawaban ke agent selama masih ada kiriman yang belum terbaca. Ia menahannya paling lama sekitar 4 detik, tetapi hanya bila jawaban sebelumnya belum lebih dari 26 detik yang lalu. Kalau sudah lebih, ia menunggu sampai semua kiriman terbaca, dan itu bisa jauh lebih lama (lihat bagian berikutnya). Kekhawatirannya: agent yang mengirim tanpa jeda tidak pernah dijawab, lalu memutus koneksi sesudah 60 detik. Itu tidak terjadi selama `gosentra` sanggup mengikuti. Pada 1.000 baris per detik jawaban datang dalam 0,1 detik. Pada 5.000 dan 18.573 baris per detik penahanan itu benar-benar terjadi, dan jawaban terlama datang sesudah 4,0 dan 4,5 detik. Semua keepalive dijawab dan koneksi tidak pernah putus. Agent asli baru bisa mengirim secepat ini bila batas lajunya dilonggarkan, lihat [butir 1](#1-agent-membuang-baris-yang-tidak-sempat-dikirim-perlu-keputusan).
+GoSentra menahan jawaban ke agent selama masih ada kiriman yang belum terbaca. Ia menahannya paling lama sekitar 4 detik, tetapi hanya bila jawaban sebelumnya belum lebih dari 26 detik yang lalu. Kalau sudah lebih, ia menunggu sampai semua kiriman terbaca, dan itu bisa jauh lebih lama (lihat bagian berikutnya). Kekhawatirannya: agent yang mengirim tanpa jeda tidak pernah dijawab, lalu memutus koneksi sesudah 60 detik. Itu tidak terjadi selama `gosentra` sanggup mengikuti. Pada 1.000 baris per detik jawaban datang dalam 0,1 detik. Pada 5.000 dan 18.573 baris per detik penahanan itu benar-benar terjadi, dan jawaban terlama datang sesudah 4,0 dan 4,5 detik. Semua keepalive dijawab dan koneksi tidak pernah putus. Agent asli baru bisa mengirim secepat ini bila batas lajunya dilonggarkan, lihat [butir 1](#1-agent-membuang-baris-saat-log-datang-terlalu-cepat-perlu-keputusan).
 
 ### Di atas kemampuannya
 
@@ -226,7 +242,7 @@ Dengan 50 agent, batasnya sekitar 10.000 baris per detik, 20 kali target. Jalan 
 - Di satu agent simulasi menunggu sampai 16.901 baris (diukur). Agent asli menahan 1024 baris dan membuang selebihnya. Andaikan 5000 tempat di `client_buffer` juga terpakai, sedikitnya sekitar 11.000 dari 30.000 baris agent itu hilang (dihitung).
 - Tiap kali koneksinya putus, agent asli juga bisa kehilangan satu atau dua baris.
 
-GoSentra tidak melihat baris yang dibuang agent. Jadi hasil "semua tersimpan" di uji beban hanya berlaku untuk bagian `gosentra`. `load.ps1` sekarang mencetak berapa baris yang menunggu di satu agent, dan memberi catatan bila lebih dari 1024 atau bila satu agent diminta mengirim lebih dari 500 baris per detik.
+GoSentra tidak tahu berapa baris yang dibuang agent: pembaca log tidak melapor sama sekali, dan pesan `Agent buffer` tidak menyebut jumlah. Jadi hasil "semua tersimpan" di uji beban hanya berlaku untuk bagian `gosentra`. `load.ps1` sekarang mencetak berapa baris yang menunggu di satu agent, dan memberi catatan bila lebih dari 1024 atau bila satu agent diminta mengirim lebih dari 500 baris per detik.
 
 ## Lima skenario dengan agent asli
 
@@ -242,7 +258,7 @@ GoSentra tidak melihat baris yang dibuang agent. Jadi hasil "semua tersimpan" di
 
 ## Yang belum diverifikasi
 
-- **CT Proxmox.** Batas memori dan CPU di LXC, unit systemd, dan `MemoryMax` di CT unprivileged belum pernah dijalankan.
+- **CT Proxmox.** Batas memori dan CPU di LXC, dan `MemoryMax` di CT unprivileged, belum pernah dijalankan. Unit systemd baru dijalankan di container Debian 12 di mesin dev.
 - **Banyak agent asli sekaligus.** Agent simulasi memakai kode protokol yang sama dengan server, jadi kesalahan yang sama di kedua sisi tidak akan terlihat di uji beban; itu dijaga oleh skenario dengan agent asli. Semua agent simulasi juga datang dari satu alamat.
 - **BunkerWeb, Cloudflare, dan FortiGate sungguhan.** Format log dan nama setting BunkerWeb diambil dari dokumentasinya.
 - **Database GeoIP sungguhan.** Pencarian GeoIP aktif selama uji beban, tetapi alamat uji tidak ada di database uji, jadi tidak satu pun baris mendapat negara. Biaya pencarian yang berhasil, dan cache dari database sungguhan yang jauh lebih besar, belum terukur.
@@ -258,7 +274,7 @@ Tidak satu pun menghalangi fase 2. Dicatat supaya tidak mengejutkan.
 
 **Baris yang bisa hilang**
 
-- Agent sendiri kadang kehilangan satu atau dua baris saat koneksinya putus (satu baris pada 10 dari 72 pembekuan). GoSentra belum menghitungnya. Lompatan pada nomor pesan bisa dijadikan metrik; diusulkan untuk fase 2.
+- Agent sendiri kadang kehilangan satu atau dua baris saat koneksinya putus (satu baris pada 10 dari 72 pembekuan). GoSentra belum menghitungnya. Lompatan pada nomor pesan hanya akan menunjukkan baris ini, bukan yang dibuang di [butir 1](#1-agent-membuang-baris-saat-log-datang-terlalu-cepat-perlu-keputusan): baris itu dibuang sebelum diberi nomor (diukur: dari 4.000 baris 1.491 tersimpan, dan nomornya naik 1.492).
 - Bila antrean `gosentra` penuh, agent yang sudah macet lebih dari 4 detik saat jawabannya dikirim, atau yang dihentikan paling lama 26 detik sesudah jawaban terakhirnya, bisa kehilangan baris yang belum terbaca. Dalam uji khusus hanya 1.365 dari 4.000 baris sampai. Ini tercatat sebagai satu `failed` per koneksi, bukan per baris.
 - `gosentra_events_dropped_total` adalah **batas bawah**. Data yang belum sempat dibaca saat koneksi diputus, key dicabut, atau batas tercapai tidak ikut dihitung.
 - Baris yang ditolak VictoriaLogs selagi `gosentra` berhenti hanya muncul sebagai peringatan di log.
@@ -269,8 +285,8 @@ Tidak satu pun menghalangi fase 2. Dicatat supaya tidak mengejutkan.
 
 **Status dan koneksi**
 
-- Selama VictoriaLogs mati, agent yang ditahan tetap tampil `active`. Lihat `gosentra_vlogs_up` untuk penyebabnya.
-- Sesudah macet lebih dari sekitar 26 detik, agent yang terus mengirim cepat baru dijawab lagi sesudah menyambung ulang sekali. Agent yang keepalive-nya diatur jauh lebih jarang dari 20 detik bisa mengalaminya terus. Yang paling mungkin mengalaminya adalah agent dengan `client_buffer` yang dinaikkan atau dimatikan, karena ia mengirim tanpa jeda; lihat pilihan di [butir 1](#1-agent-membuang-baris-yang-tidak-sempat-dikirim-perlu-keputusan).
+- Selama VictoriaLogs mati, agent yang ditahan tetap tampil `active`. Lihat `gosentra_vlogs_up` untuk penyebabnya, tetapi angka itu hanya berubah saat ada baris yang dikirim: 0 sesudah `gosentra` start sampai baris pertama tersimpan, dan tetap 1 bila VictoriaLogs mati selagi tidak ada baris masuk.
+- Sesudah macet lebih dari sekitar 26 detik, agent yang terus mengirim cepat baru dijawab lagi sesudah menyambung ulang sekali. Agent yang keepalive-nya diatur jauh lebih jarang dari 20 detik bisa mengalaminya terus. Yang paling mungkin mengalaminya adalah agent dengan `client_buffer` yang dinaikkan atau dimatikan, karena ia mengirim tanpa jeda; lihat pilihan di [butir 1](#1-agent-membuang-baris-saat-log-datang-terlalu-cepat-perlu-keputusan).
 - Agent yang ditahan selagi menunggu jawaban diperiksa 100 kali per detik, sehingga memakai sedikit CPU.
 - `gosentra agent list` tidak menampilkan waktu pendaftaran.
 
@@ -290,7 +306,7 @@ Tidak satu pun menghalangi fase 2. Dicatat supaya tidak mengejutkan.
 
 | Fase | Isi |
 |---|---|
-| 2 | Dashboard, login, halaman server dan log, live tail, alur Tambah Agent. API spike tanpa autentikasi dihapus. Usulan: metrik untuk baris yang hilang di sisi agent |
+| 2 | Dashboard, login, halaman server dan log, live tail, alur Tambah Agent. API spike tanpa autentikasi dihapus. Usulan: peringatan dari pesan `Agent buffer` milik agent, dan mencari cara membaca `drops` dari pembaca log |
 | 3 | Rule, alert, notifikasi. Baris nginx error dan Laravel tidak boleh menjadi satu-satunya dasar blokir |
 | 4 | CrowdSec dan `install.sh`; memori CrowdSec yang sudah berisi data |
 | 5 | Blokir manual lewat Cloudflare dan FortiGate; kepercayaan pada header Cloudflare per situs |

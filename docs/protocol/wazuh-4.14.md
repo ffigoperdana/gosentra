@@ -262,13 +262,27 @@ Jawaban GoSentra masih bisa menghapus baris yang sedang di perjalanan bila antre
 
 ### Baris yang hilang di sisi agent
 
-Agent bawaan **tidak** menyimpan baris tanpa batas selagi offline. Kesimpulan awal dari uji 29 Desember (800 dari 800 baris sampai sesudah server mati 80 detik, "agent melanjutkan dari posisi file terakhir") hanya berlaku karena jumlah barisnya di bawah batas antrean.
+Agent bawaan membuang baris yang tidak muat di antreannya, selagi offline **dan selagi tersambung**. Kesimpulan awal dari uji 29 Desember (800 dari 800 baris sampai sesudah server mati 80 detik, "agent melanjutkan dari posisi file terakhir") hanya berlaku karena jumlah barisnya di bawah batas antrean. Koreksi 30 Desember 2026: tabel di bawah semula menyebut antrean logcollector hanya penuh selagi agent offline atau ditahan. Itu salah; ia juga penuh pada lonjakan singkat.
 
 | Keadaan | Yang hilang | Jejaknya |
 |---|---|---|
-| Agent offline, atau server lama tidak membaca | logcollector terus membaca file dan hanya menahan 1024 baris (`logcollector.queue_size`, 128 sampai 220000). Selebihnya dibuang. Server mati 80 detik dengan 50 baris per detik: 3277 dari 4750 baris hilang | `Target 'agent' message queue is full (1024). Log lines may be lost.` di `ossec.log`; jumlahnya di `drops` pada `wazuh-logcollector.state`. GoSentra tidak bisa melihatnya |
+| Agent offline, server lama tidak membaca, **atau lebih dari sekitar 1000 baris datang sekaligus selagi agent tersambung** | logcollector terus membaca file dan hanya menahan 1024 baris (`logcollector.queue_size`, 128 sampai 220000). Selebihnya dibuang. Server mati 80 detik dengan 50 baris per detik: 3277 dari 4750 baris hilang | `drops` di `/var/ossec/var/run/wazuh-logcollector.state`, tepat per baris, ditulis tiap 60 detik (`logcollector.state_interval`). `ossec.log` memuat `Target 'agent' message queue is full (1024). Log lines may be lost.`, tetapi hanya sekali walau antreannya penuh tujuh kali. GoSentra tidak bisa melihatnya |
+| Lebih dari 500 baris per detik terus-menerus, atau logcollector menyerahkan lebih banyak dari yang muat di `client_buffer` (bawaan 5000 event, dikirim 500 per detik) | yang tidak muat di `client_buffer`. Tidak masuk `drops` | agent mengirim `wazuh: Agent buffer: '90%'.`, `'full'.` (berulang tiap 2 detik), dan `'normal'.` sebagai log biasa dengan lokasi `wazuh-agent`. GoSentra menyimpannya dengan `source` `raw`. Jumlahnya tidak disebut |
 | Agent tidak bisa mengirim selama 30 detik (`agent.send_timeout`) karena server tidak membaca | pesan yang baru terkirim sebagian, dan pesan yang menunggu di belakangnya: 1 sampai 2 baris log tiap kali (13 dari 13 kejadian) | `Partial write to server` di `ossec.log`; di GoSentra `gosentra_events_dropped_total{reason="truncated"}` naik satu; empat counter pesan tidak pernah sampai (11 dari 11 kejadian yang counternya direkam), jadi tidak semuanya milik baris log |
 | Agent memutus koneksi tepat saat mengirim | satu baris, pada 10 dari 72 pembekuan dengan 20 baris per detik | hanya counter pesan yang melompat satu. `ossec.log` tidak menyebutnya pada tingkat log bawaan, dan GoSentra belum menghitungnya |
+
+**Lonjakan selagi tersambung.** Diukur 30 Desember 2026 dalam dua pengukuran terpisah, dengan satu agent dan tanpa gangguan apa pun: baris nginx bernomor ditambahkan ke satu file, lalu yang tersimpan dihitung. Tiap angka adalah satu jalan.
+
+| Yang ditulis | Bawaan | `logcollector.queue_size=100000` | Ditambah `client_buffer` 100000 |
+|---|---|---|---|
+| 1500 sekaligus | 1123, 1144, 1201, 1215 | | |
+| 4000 sekaligus | 1491, 1511, 1526, 1656, 1795 | 4000, 4000, 4000 | |
+| 5000 sekaligus | | 5000 | |
+| 8000 sekaligus | | 5027, 5031 | 8000 |
+| 1000 per detik, 40 detik | 23531, 23720 | 23517 | 40000 |
+
+- Penyebab yang paling mungkin, tidak dibuktikan: logcollector membaca file tiap 2 detik (`logcollector.loop_timeout=2`), sampai 10000 baris sekali baca (`logcollector.max_lines`), dan semuanya masuk ke antrean sekaligus.
+- Baris yang dibuang tidak pernah mendapat counter pesan. Antrean logcollector: 4000 baris ditulis, 1491 tersimpan, counter agent naik 1492. `client_buffer`: 8000 ditulis, 5031 tersimpan, counter naik 5038 (termasuk pesan lain). Lompatan counter karena itu tidak menunjukkan kehilangan ini.
 
 Dengan `logcollector.queue_size=100000` di `local_internal_options.conf`, 8 gangguan VictoriaLogs selama 75 detik (50 baris per detik) tidak lagi kehilangan baris karena antrean penuh; yang tersisa hanya 2 baris pada masing-masing dari 3 kejadian `Partial write`.
 
