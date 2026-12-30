@@ -1,0 +1,19 @@
+[package]
+name = "loadgen"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+gosentra-proto = { path = "../../crates/gosentra-proto" }
+rand = "0.10.5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+time = { version = "0.3.55", features = ["formatting", "macros"] }
+tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+gosentra-decode = { path = "../../crates/gosentra-decode" }
+tokio = { version = "1.55.1", features = ["test-util"] }

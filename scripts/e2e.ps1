@@ -2,11 +2,9 @@
 # the same time, each in a compose project of its own. Exits 0 only if all pass.
 # What a scenario leaves behind is in tests/e2e/.out/<scenario>/. After
 # -TimeoutSeconds, those that still run have failed.
-#
-# docker writes its progress to stderr, so only $LASTEXITCODE tells whether a
-# command failed. A docker command can also hang, so each one runs in a job that
-# is not waited for longer than a limit.
 param([string[]]$Scenario, [int]$TimeoutSeconds = 900)
+
+. (Join-Path $PSScriptRoot 'docker-jobs.ps1')
 
 $all = 'base', 'outage', 'backpressure', 'freeze', 'offline'
 # `powershell -File` passes a list as one word.
@@ -21,30 +19,6 @@ if ($unknown) {
 
 $root = Split-Path -Parent $PSScriptRoot
 $composeFile = Join-Path $root 'tests\e2e\compose.yml'
-
-# Prints what the job writes until it ends. Throws if it fails or takes longer
-# than this many seconds.
-function Complete-Job($Job, [int]$Seconds) {
-    $deadline = (Get-Date).AddSeconds($Seconds)
-    do {
-        $ended = Wait-Job $Job -Timeout 1
-        Receive-Job $Job -ErrorAction Continue
-    } until ($ended -or (Get-Date) -ge $deadline)
-    if (-not $ended) { throw "$($Job.Name) has not ended within $Seconds seconds" }
-    if ($Job.State -ne 'Completed') { throw "$($Job.Name) failed" }
-}
-
-$runDocker = {
-    param([string[]]$Arguments)
-    docker @Arguments 2>&1 | ForEach-Object { "$_" }
-    if ($LASTEXITCODE -ne 0) { throw "docker $Arguments failed with exit code $LASTEXITCODE" }
-}
-
-function Invoke-Build([string[]]$Arguments) {
-    $job = Start-Job -Name "docker $Arguments" -ScriptBlock $runDocker -ArgumentList (, $Arguments)
-    $script:jobs += $job
-    Complete-Job $job 1800
-}
 
 # Removes all that the scenarios have in docker. Nothing in there is worth waiting
 # for, the logs are saved before.
@@ -164,8 +138,8 @@ try {
         }
     }
 
-    Invoke-Build 'build', '-t', 'gosentra:dev', $root
-    Invoke-Build 'compose', '-p', 'gosentra-e2e', '-f', $composeFile, 'build'
+    Invoke-DockerJob ('build', '-t', 'gosentra:dev', $root) 1800
+    Invoke-DockerJob ('compose', '-p', 'gosentra-e2e', '-f', $composeFile, 'build') 1800
 
     $started = Get-Date
     $running = @($Scenario | ForEach-Object {

@@ -11,7 +11,8 @@ Spec yang disetujui ada di `docs/DESIGN.md`; fakta protokol ada di `docs/protoco
 - `MAX_MSG = 65536` byte per pesan, `MAX_PAYLOAD = 65408` byte.
 - Dependensi harus bisa di-build statis ke `x86_64-unknown-linux-musl`: tanpa OpenSSL, rustls memakai `ring`.
 - Runtime tokio: `worker_threads(2)`.
-- Container `gosentra` di e2e memakai `mem_limit: 256m`.
+- Container `gosentra` di e2e dan uji beban memakai `mem_limit: 256m`. Tidak ada antrean, cache, atau label metrik tanpa batas.
+- Baris log tidak boleh hilang diam-diam: yang dibuang dihitung di `gosentra_events_dropped_total`.
 - Agent uji: paket `wazuh-agent=4.14.*` dari repositori apt resmi Wazuh 4.x.
 - API spike tanpa autentikasi, default bind `127.0.0.1`, dan hanya hidup sampai fase 2.
 - Versi crate: stabil terbaru saat ditambahkan; `Cargo.lock` di-commit.
@@ -26,6 +27,20 @@ Mesin dev (Windows) tidak punya Rust, dan toolchain tidak boleh dipasang di host
 ```
 
 PowerShell menelan argumen `--` yang tidak dikutip; tulis `'--'` bila perlu meneruskannya ke cargo.
+
+## Test dengan server yang berjalan
+
+Keduanya membangun image rilis sendiri dan membersihkan container-nya sesudah selesai. Exit code 0 hanya bila semua lulus.
+
+```powershell
+.\scripts\e2e.ps1                              # lima skenario dengan agent Wazuh asli, sekitar 4 menit
+.\scripts\e2e.ps1 -Scenario base,offline       # sebagian saja; keluarannya di tests/e2e/.out/
+.\scripts\load.ps1 -Minutes 10                 # 50 agent simulasi, 500 baris per detik
+.\scripts\load.ps1 -Minutes 3 -Outage          # VictoriaLogs dimatikan 60 detik di tengah
+.\scripts\load.ps1 -Agents 1 -Rate 5000 -Minutes 2   # satu agent yang mengirim tanpa jeda
+```
+
+`load.ps1` adalah pengukuran: jangan jalankan bersama pekerjaan berat lain, dan jangan dua sekaligus. Ia butuh minimal 4 CPU, karena server memakai CPU 0 dan 1, generatornya CPU 2 dan 3.
 
 Versi Rust dipin di `rust-toolchain.toml` dan tag image di `deploy/dev/Dockerfile`; keduanya diganti bersamaan, lalu image di-build ulang:
 

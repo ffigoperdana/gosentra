@@ -1,5 +1,9 @@
 target
 .git
 .superpowers
-docs/reference
-tests/e2e/.out
+# Not needed for building, and some change with every test run.
+*.md
+docs
+scripts
+tests/e2e
+tests/load

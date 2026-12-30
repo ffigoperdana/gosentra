@@ -139,21 +139,25 @@ Tidak ada penyimpangan yang memaksa perubahan kode. Rincian yang ditambahkan ata
 
 ## Hal yang harus ditangani (mulai fase 1)
 
-1. **Counter pesan keluar bisa terpakai dua kali.** Counter dimulai dari detik unix, jadi dua sesi dalam satu detik bisa memakai angka yang sama, sampai counter disimpan permanen. Akibatnya agent mungkin mengabaikan balasan dari server; apakah agent memang memeriksa counter ini belum terverifikasi. Kerjakan bersama butir 10, yaitu counter pesan masuk.
-2. **Antrean event dibatasi jumlah, bukan ukuran.** Batasnya 20.000 event; kasus terburuk sekitar 1,3 GB, jauh di atas anggaran 256 MB. Perlu batas dalam byte.
-3. **Tidak ada batas waktu diam sesudah agent terautentikasi.** Server yang mati listrik tetap tampil "terhubung" sampai menyambung ulang atau ada penulisan yang gagal. Status `disconnected` adalah pekerjaan fase 1.
-4. **Satu agent terdaftar bisa mengisi antrean itu dengan murah.** Payload 64 KB yang mudah dikompresi, saat pemroses event macet, cukup untuk memenuhinya.
-5. **Enrollment terbuka bila password tidak diberikan.** `deploy/systemd/gosentra.service` sekarang memberi `--enroll-password-file /etc/gosentra/enroll.pass`, sehingga service tidak mau start tanpa file berisi password; cara menyiapkannya ada di komentar unit itu. Binary-nya sendiri, bila dijalankan tanpa opsi tersebut, tetap membuka enrollment untuk siapa pun yang bisa menjangkau port 1515, dengan satu peringatan di log. Jalankan di luar unit itu selalu dengan opsinya.
-6. **Jumlah nama komponen `state_rows` per agent** (hanya API spike). Sempat tanpa batas; sudah dibatasi di commit `7cba3ee`. Penyimpanan inventory di fase berikutnya perlu batas serupa.
-7. **Enroll ulang mengambil alih nama.** Siapa pun yang punya password enrollment bisa mendaftarkan nama agent yang sudah ada; key diganti dan agent yang sedang jalan terputus. Agent mengirim sidik key lamanya (`K:`), yang sekarang diabaikan. Diputuskan bersama rancangan token sekali pakai.
-8. **Perilaku agent yang harus diikuti fase 1 dan 6:** path FIM di `data.index`; keepalive pertama 20 detik sesudah sambungan pertama; interval sinkronisasi digandakan sesudah `no_data`; keepalive menulis `x merged.mg` bila tanpa konfigurasi terpusat.
-9. **Belum diuji ke agent asli:** `checksum_fail`, pemetaan `ar.conf` dan pencabutan otomatis, push `merged.mg`, TLS 1.2, `#ping`, dan apakah agent memeriksa counter pesan dari manager.
-10. **Counter pesan masuk tidak diperiksa.** `gosentra` hanya memakai isi pesan dan membuang counternya. Siapa pun yang bisa merekam lalu lintas di jaringan server bisa mengirim ulang pesan rekaman: koneksinya diterima sebagai agent tersebut, sesi asli didesak keluar, dan baris log lama tercatat lagi. Jadi "counter persisten" di fase 1 berarti dua arah: keluar (butir 1) dan masuk.
-11. **Penulisan ke agent yang gagal menghentikan pembacaan.** Baris log yang sudah diterima di koneksi itu tetapi belum diproses hilang, tanpa catatan bahwa ada yang hilang.
-12. **Slot koneksi bisa dipenuhi pihak lain.** Port 1514 punya 256 slot yang dipakai bersama oleh agent dan koneksi yang belum terautentikasi; port 1515 punya 64. Peer di jaringan server bisa menahan slot itu bergiliran per 30 detik dan menunda agent yang mau menyambung ulang atau mendaftar. Selain itu, setiap pesan buruk menulis satu peringatan tanpa batas laju, sehingga log bisa dibanjiri.
-13. **Key agent disimpan tanpa enkripsi** di `client.keys` (mode file 0600), padahal spec 5.8 meminta enkripsi saat disimpan. Siapa pun yang bisa membaca file itu atau salinan cadangannya bisa menyamar sebagai agent dan membuka pesannya.
+Diperbarui 30 Desember 2026, sesudah fase 1: status tiap butir ditulis di akhirnya. Teks butirnya sendiri menggambarkan keadaan di akhir fase 0. Rinciannya di [laporan fase 1](fase-1-laporan.md).
+
+1. **Counter pesan keluar bisa terpakai dua kali.** Counter dimulai dari detik unix, jadi dua sesi dalam satu detik bisa memakai angka yang sama, sampai counter disimpan permanen. Akibatnya agent mungkin mengabaikan balasan dari server; apakah agent memang memeriksa counter ini belum terverifikasi. Kerjakan bersama butir 10, yaitu counter pesan masuk. **Selesai di fase 1:** counter disimpan di database. Agent ternyata tidak memeriksanya pada konfigurasi bawaan.
+2. **Antrean event dibatasi jumlah, bukan ukuran.** Batasnya 20.000 event; kasus terburuk sekitar 1,3 GB, jauh di atas anggaran 256 MB. Perlu batas dalam byte. **Selesai di fase 1:** batasnya sekarang 32 MiB, bukan jumlah event.
+3. **Tidak ada batas waktu diam sesudah agent terautentikasi.** Server yang mati listrik tetap tampil "terhubung" sampai menyambung ulang atau ada penulisan yang gagal. Status `disconnected` adalah pekerjaan fase 1. **Selesai di fase 1:** `disconnected` sesudah 120 detik tanpa pesan.
+4. **Satu agent terdaftar bisa mengisi antrean itu dengan murah.** Payload 64 KB yang mudah dikompresi, saat pemroses event macet, cukup untuk memenuhinya. **Selesai di fase 1:** satu agent paling banyak memakai 4 MiB dari antrean itu.
+5. **Enrollment terbuka bila password tidak diberikan.** `deploy/systemd/gosentra.service` sekarang memberi `--enroll-password-file /etc/gosentra/enroll.pass`, sehingga service tidak mau start tanpa file berisi password; cara menyiapkannya ada di komentar unit itu. Binary-nya sendiri, bila dijalankan tanpa opsi tersebut, tetap membuka enrollment untuk siapa pun yang bisa menjangkau port 1515, dengan satu peringatan di log. Jalankan di luar unit itu selalu dengan opsinya. **Selesai di fase 1:** password diganti token sekali pakai, dan enrollment tanpa token tidak ada lagi.
+6. **Jumlah nama komponen `state_rows` per agent** (hanya API spike). Sempat tanpa batas; sudah dibatasi di commit `7cba3ee`. Penyimpanan inventory di fase berikutnya perlu batas serupa. **Masih terbuka:** batas di API spike tetap ada; penyimpanan inventory adalah fase 6.
+7. **Enroll ulang mengambil alih nama.** Siapa pun yang punya password enrollment bisa mendaftarkan nama agent yang sudah ada; key diganti dan agent yang sedang jalan terputus. Agent mengirim sidik key lamanya (`K:`), yang sekarang diabaikan. Diputuskan bersama rancangan token sekali pakai. **Selesai di fase 1:** mengganti agent yang sudah ada butuh token khusus untuk nama itu.
+8. **Perilaku agent yang harus diikuti fase 1 dan 6:** path FIM di `data.index`; keepalive pertama 20 detik sesudah sambungan pertama; interval sinkronisasi digandakan sesudah `no_data`; keepalive menulis `x merged.mg` bila tanpa konfigurasi terpusat. **Sebagian:** keepalive sudah diikuti; path FIM, interval sinkronisasi, dan `merged.mg` adalah fase 6.
+9. **Belum diuji ke agent asli:** `checksum_fail`, pemetaan `ar.conf` dan pencabutan otomatis, push `merged.mg`, TLS 1.2, `#ping`, dan apakah agent memeriksa counter pesan dari manager. **Sebagian:** agent tidak memeriksa counter dari manager (terjawab di fase 1). TLS 1.2 baru diuji dengan client uji, bukan agent asli. `#ping` tidak pernah terlihat dikirim agent. `checksum_fail`, `ar.conf`, dan `merged.mg` adalah fase 6.
+10. **Counter pesan masuk tidak diperiksa.** `gosentra` hanya memakai isi pesan dan membuang counternya. Siapa pun yang bisa merekam lalu lintas di jaringan server bisa mengirim ulang pesan rekaman: koneksinya diterima sebagai agent tersebut, sesi asli didesak keluar, dan baris log lama tercatat lagi. Jadi "counter persisten" di fase 1 berarti dua arah: keluar (butir 1) dan masuk. **Selesai di fase 1**, dengan toleransi mundur 20.000 pesan selama agent tidak tersambung.
+11. **Penulisan ke agent yang gagal menghentikan pembacaan.** Baris log yang sudah diterima di koneksi itu tetapi belum diproses hilang, tanpa catatan bahwa ada yang hilang. **Selesai di fase 1:** koneksi lama dibaca sampai habis sebelum ditutup, dan yang terbuang dihitung.
+12. **Slot koneksi bisa dipenuhi pihak lain.** Port 1514 punya 256 slot yang dipakai bersama oleh agent dan koneksi yang belum terautentikasi; port 1515 punya 64. Peer di jaringan server bisa menahan slot itu bergiliran per 30 detik dan menunda agent yang mau menyambung ulang atau mendaftar. Selain itu, setiap pesan buruk menulis satu peringatan tanpa batas laju, sehingga log bisa dibanjiri. **Selesai di fase 1:** koneksi yang belum terautentikasi dibatasi per IP, dan peringatan dibatasi lajunya.
+13. **Key agent disimpan tanpa enkripsi** di `client.keys` (mode file 0600), padahal spec 5.8 meminta enkripsi saat disimpan. Siapa pun yang bisa membaca file itu atau salinan cadangannya bisa menyamar sebagai agent dan membuka pesannya. **Selesai di fase 1:** key dienkripsi dengan master key dari file terpisah.
 
 ## Belum terverifikasi
+
+Keadaan di akhir fase 0. Yang masih berlaku ada di bagian yang sama pada [laporan fase 1](fase-1-laporan.md#yang-belum-diverifikasi).
 
 Protokol (kolom "belum" di dokumen protokol):
 
@@ -183,6 +187,13 @@ Di luar protokol:
 Dicatat di sini supaya tidak hilang. Tidak satu pun menghalangi mulainya fase 1.
 
 ### Fase 1
+
+Semua selesai di fase 1, kecuali dua yang ditunda sampai ada pemakainya:
+
+- `IngestEvent::RsyncState` membawa isi pesan: fase 6.
+- Validasi `ip`, `groups`, `version`, dan `key_hash`: saat field itu mulai dipakai (`groups` di fase 6). Fase 1 tidak memakai satu pun.
+
+Daftar aslinya:
 
 - Simpan key turunan per sesi, jangan diturunkan ulang tiap pesan (`remoted.rs`).
 - Batasi laju peringatan untuk pesan buruk (`remoted.rs`).

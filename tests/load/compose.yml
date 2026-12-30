@@ -1,0 +1,75 @@
+# gosentra and VictoriaLogs with the resources they are to get, under the load of
+# simulated agents. Run with scripts/load.ps1, which creates the files under .out/.
+# Needs four CPUs.
+
+services:
+  gosentra:
+    image: gosentra:dev
+    cpuset: "0,1"
+    mem_limit: 256m
+    # No swap: what does not fit is to fail, not to get slow.
+    memswap_limit: 256m
+    # Starts without it. This is for `up -d gosentra`, which is to start both.
+    depends_on: [victoria-logs]
+    command:
+      - serve
+      - --data-dir=/data
+      - --master-key-file=/run/master.key
+      - --spike-api-addr=0.0.0.0:8440
+      - --victoria-logs-url=http://victoria-logs:9428
+      - --geoip-city-file=/geoip/GeoIP2-City-Test.mmdb
+      - --geoip-asn-file=/geoip/GeoLite2-ASN-Test.mmdb
+    volumes:
+      - ./.out/secrets/master.key:/run/master.key:ro
+      - ../../crates/gosentra-decode/tests/fixtures/mmdb:/geoip:ro
+      - data:/data
+
+  victoria-logs:
+    image: victoriametrics/victoria-logs:v1.57.0
+    cpuset: "0,1"
+    mem_limit: 512m
+    memswap_limit: 512m
+    # As in deploy/systemd/victoria-logs.service.
+    command:
+      - -storageDataPath=/vlogs
+      - -httpListenAddr=:9428
+      - -retentionPeriod=30d
+      - -retention.maxDiskUsagePercent=70
+      - -memory.allowedBytes=256MiB
+    volumes:
+      - vlogs:/vlogs
+
+  loadgen:
+    build:
+      context: ../..
+      dockerfile: tests/load/Dockerfile
+    image: gosentra-load
+    cpuset: "2,3"
+    command:
+      - loadgen
+      - --authd=gosentra:1515
+      - --remoted=gosentra:1514
+      - --tokens-file=/run/tokens
+      - --agents=${LOAD_AGENTS:?run scripts/load.ps1}
+      - --rate=${LOAD_RATE}
+      - --seconds=${LOAD_SECONDS}
+    volumes:
+      - ./.out/secrets/tokens:/run/tokens:ro
+
+  # Where scripts/load.ps1 runs tools.sh.
+  tools:
+    image: gosentra-load
+    cpuset: "2,3"
+    init: true
+    # To read what the cgroups of the servers count.
+    cgroup: host
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./tools.sh:/tools.sh:ro
+      - ./.out:/out
+      # The database, for creating tokens.
+      - data:/data
+
+volumes:
+  data:
+  vlogs:
