@@ -18,6 +18,8 @@ Hasilnya satu file, `target/rilis/gosentra`, untuk Linux x86-64. Salin ke server
 sudo install -m 0755 gosentra /usr/local/bin/gosentra
 ```
 
+**Firewall.** Agent menghubungi server GoSentra di TCP 1515 (mendaftar) dan 1514 (mengirim log). Buka keduanya hanya di jaringan privat, hanya untuk alamat server yang dipasangi agent. **Jangan pernah dari internet**, jadi jangan buat port forward untuk keduanya. Kerjakan ini sebelum menjalankan layanannya: bawaannya `gosentra` menerima koneksi di semua alamat IPv4 server itu.
+
 **Layanan.** Ikuti komentar di [victoria-logs.service](../systemd/victoria-logs.service) dan [gosentra.service](../systemd/gosentra.service): program VictoriaLogs, dua user, dan master key. Salin kedua file itu ke `/etc/systemd/system/`, lalu:
 
 ```
@@ -28,9 +30,7 @@ systemctl is-active victoria-logs gosentra
 
 Keduanya harus menjawab `active`.
 
-**Firewall.** Agent menghubungi server GoSentra di TCP 1515 (mendaftar) dan 1514 (mengirim log). Buka keduanya hanya di jaringan privat, hanya untuk alamat server yang dipasangi agent. **Jangan pernah dari internet**, jadi jangan buat port forward untuk keduanya.
-
-Periksa dari server yang akan dipasangi agent. Masing-masing harus menjawab `terbuka`:
+**Tes port.** Jalankan di server yang akan dipasangi agent. Masing-masing harus menjawab `terbuka`:
 
 ```
 timeout 3 bash -c '</dev/tcp/gosentra.example.internal/1515' && echo terbuka
@@ -172,6 +172,7 @@ Perlu bila key agent bocor, VM dipulihkan dari snapshot lama, atau database GoSe
 
    ```
    sudo systemctl stop wazuh-agent
+   sudo install -m 0640 -o root -g wazuh /dev/null /var/ossec/etc/authd.pass
    sudo tee /var/ossec/etc/authd.pass > /dev/null
    sudo truncate -s 0 /var/ossec/etc/client.keys
    sudo systemctl start wazuh-agent
@@ -183,7 +184,7 @@ Perlu bila key agent bocor, VM dipulihkan dari snapshot lama, atau database GoSe
    sudo -u gosentra gosentra agent list --data-dir /var/lib/gosentra
    ```
 
-   `web01` harus muncul sekali, `active`, dengan **nomor baru**. Nomor lamanya hilang dari daftar, dan sejak itu key lama ditolak. Kalau nomornya masih yang lama, key belum diganti dan **key lama masih berlaku**.
+   `web01` harus muncul sekali, `active`, dengan **nomor baru**. Nomor lamanya hilang dari daftar, dan sejak itu key lama ditolak. Kalau nomornya masih yang lama, key belum diganti dan **key lama masih berlaku**. Kecualinya bila database GoSentra baru saja diganti: nomor dihitung lagi dari 001, jadi bisa kebetulan sama, dan key lama sudah tidak dikenal sejak database diganti.
 
 Siapa pun yang sesudah itu mencoba key lama terlihat di log GoSentra dengan nomor lamanya, misalnya `UnknownAgent("001")`:
 
@@ -204,7 +205,8 @@ sudo journalctl -u gosentra -n 30             # di server GoSentra
 |---|---|---|
 | `Unable to connect to enrollment service at '[...]:1515'` | alamat salah, port tertutup, atau `gosentra` mati | periksa `<address>` di `ossec.conf`, lalu tes port di [langkah 1](#1-siapkan-server-gosentra) |
 | `No authentication password provided`, lalu `Invalid password` | agent tidak bisa membaca `authd.pass` | ulangi [langkah 3](#3-beri-token); pemiliknya harus `root:wazuh` dengan mode `0640` |
-| `Using password specified on file`, lalu `Invalid password` | token salah ketik, sudah terpakai, atau lewat satu jam | buat token baru |
+| `Using password specified on file`, lalu `Invalid password` | token salah ketik, sudah terpakai, atau lewat satu jam; atau token dibuat dengan `--agent-name` yang tidak sama dengan hostname server itu | cocokkan namanya dengan `hostname`, lalu buat token baru |
+| `Invalid element in the configuration: 'localfile'`, dan agent tidak start | blok `<localfile>` ditempel di luar `<ossec_config>` | bungkus seperti contoh di [langkah 4](#4-pilih-log-yang-dikirim) |
 | `Duplicate agent name: web01` | nama itu sudah terdaftar | kalau memang server yang sama, ikuti [Beri key baru](#beri-key-baru); kalau bukan, ganti hostname salah satunya |
 | `Trying to connect` dan `Closing connection` bergantian tiap 10 detik | GoSentra menolak key-nya | lihat log GoSentra: `UnknownAgent` berarti ikuti [Beri key baru](#beri-key-baru); hitungan pesan yang mundur berarti [butir 7 laporan](../../docs/fase-1-laporan.md#7-sesudah-memulihkan-snapshot-vm-buat-key-baru) |
 

@@ -282,7 +282,7 @@ Agent bawaan membuang baris yang tidak muat di antreannya, selagi offline **dan 
 | 1000 per detik, 40 detik | 23531, 23720 | 23517 | 40000 |
 
 - Penyebab yang paling mungkin, tidak dibuktikan: logcollector membaca file tiap 2 detik (`logcollector.loop_timeout=2`), sampai 10000 baris sekali baca (`logcollector.max_lines`), dan semuanya masuk ke antrean sekaligus.
-- Baris yang dibuang tidak pernah mendapat counter pesan. Antrean logcollector: 4000 baris ditulis, 1491 tersimpan, counter agent naik 1492. `client_buffer`: 8000 ditulis, 5031 tersimpan, counter naik 5038 (termasuk pesan lain). Lompatan counter karena itu tidak menunjukkan kehilangan ini.
+- Baris yang dibuang tidak pernah mendapat counter pesan. Antrean logcollector: 4000 baris ditulis, 1491 tersimpan, counter agent naik 1492. `client_buffer`: 8000 ditulis, 5031 tersimpan, counter naik 5035 (termasuk pesan lain). Lompatan counter karena itu tidak menunjukkan kehilangan ini.
 
 Dengan `logcollector.queue_size=100000` di `local_internal_options.conf`, 8 gangguan VictoriaLogs selama 75 detik (50 baris per detik) tidak lagi kehilangan baris karena antrean penuh; yang tersisa hanya 2 baris pada masing-masing dari 3 kejadian `Partial write`.
 

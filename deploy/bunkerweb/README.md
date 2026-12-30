@@ -66,17 +66,19 @@ Memasang agent-nya sendiri ada di [deploy/agent](../agent/README.md). Naikkan ju
 
 ### Paket Linux
 
-Log sudah ada di `/var/log/bunkerweb/`. Rotasi bawaan paket memakai `copytruncate`: baris yang ditulis di antara penyalinan dan pemotongan file hilang. Tambahkan ke `/var/ossec/etc/ossec.conf`, lalu restart `wazuh-agent`:
+Log sudah ada di `/var/log/bunkerweb/`. Rotasi bawaan paket memakai `copytruncate`: baris yang ditulis di antara penyalinan dan pemotongan file hilang. Tambahkan di akhir `/var/ossec/etc/ossec.conf`, termasuk baris `<ossec_config>`-nya (tanpa itu agent tidak mau start), lalu restart `wazuh-agent`:
 
 ```xml
-<localfile>
-  <log_format>syslog</log_format>
-  <location>/var/log/bunkerweb/access.log</location>
-</localfile>
-<localfile>
-  <log_format>syslog</log_format>
-  <location>/var/log/bunkerweb/error.log</location>
-</localfile>
+<ossec_config>
+  <localfile>
+    <log_format>syslog</log_format>
+    <location>/var/log/bunkerweb/access.log</location>
+  </localfile>
+  <localfile>
+    <log_format>syslog</log_format>
+    <location>/var/log/bunkerweb/error.log</location>
+  </localfile>
+</ossec_config>
 ```
 
 ### Docker

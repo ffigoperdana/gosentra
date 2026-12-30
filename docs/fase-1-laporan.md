@@ -19,7 +19,7 @@ Di plan tertulis bahwa agent akan "ditahan" bila server penuh, seolah tidak ada 
 | Batas bawaan di agent | Mulai membuang bila | Cara melihatnya |
 |---|---|---|
 | Pembaca log menahan 1024 baris | lebih dari sekitar 1.000 baris datang sekaligus, atau agent tidak bisa mengirim | **Tidak terlihat di GoSentra.** Lihat `drops` di server itu |
-| `client_buffer` menahan 5000 baris dan mengirim paling cepat 500 per detik | lebih dari 500 baris per detik terus-menerus | Cari `location:="wazuh-agent" "Agent buffer"` di GoSentra |
+| `client_buffer` menahan 5000 baris dan mengirim paling cepat 500 per detik | lebih dari 500 baris per detik terus-menerus | Cari `location:="wazuh-agent" "Agent buffer"` di GoSentra. Selama batas pertama masih bawaan, sebagian besar tetap hanya terlihat di `drops` |
 
 Contoh dengan agent asli yang tersambung (diukur): dari 4.000 baris sekaligus hanya 1.491 sampai 1.795 tersimpan. Dengan batas pertama dinaikkan, semuanya tersimpan. Angka lainnya ada di [Agent asli saat log melonjak](#agent-asli-saat-log-melonjak).
 
@@ -40,8 +40,8 @@ Pilihanmu, per server. Sesudah mengubah salah satunya, restart `wazuh-agent`:
   logcollector.queue_size=100000
   ```
 
-  Ini cukup untuk lonjakan sampai sekitar 5.000 baris, dan kehilangan di atas itu terlihat di GoSentra. Biayanya memori, hanya saat antreannya terisi: pembaca log naik dari 7 MiB menjadi 27 sampai 47 MiB (diukur dengan baris 100 dan 300 byte).
-- **Tahan juga lonjakan yang lebih besar dan gangguan yang lebih lama.** Untuk ini pengaturan di atas saja tidak cukup: dari 100.000 baris yang ditahan selama gangguan hanya sekitar 5.300 sampai. Ganti juga `<queue_size>5000</queue_size>` di blok `<client_buffer>` pada `/var/ossec/etc/ossec.conf` menjadi `<queue_size>100000</queue_size>`. Dengan keduanya, 90.000 dari 90.000 baris sampai.
+  Ini cukup untuk lonjakan sampai sekitar 5.000 baris, dan kehilangan di atas itu terlihat di GoSentra. Biayanya memori begitu antreannya terisi: pembaca log naik dari 7 MiB menjadi 27 sampai 47 MiB (diukur dengan baris 100 dan 300 byte), dan tidak segera turun lagi (masih 23 MiB sesudah 250 detik).
+- **Tahan juga lonjakan yang lebih besar dan gangguan yang lebih lama.** Untuk ini pengaturan di atas saja tidak cukup: dari 100.000 baris yang ditahan selama gangguan hanya sekitar 5.300 sampai. Ganti juga `<queue_size>5000</queue_size>` di blok `<client_buffer>` pada `/var/ossec/etc/ossec.conf` menjadi `<queue_size>100000</queue_size>`. Dengan keduanya, 90.000 dari 90.000 baris sampai, dan `wazuh-agentd` memakai sampai 21 MiB (biasanya 8 sampai 10).
   - *Risiko:* selagi agent mengirim simpanannya, koneksi bisa sesekali putus dan menyambung lagi, dan tiap kali bisa hilang satu atau dua baris. Lihat [Status dan koneksi](#batas-yang-diketahui).
   - *Jangan di semua server:* 50 agent yang bersamaan mengirim simpanannya melebihi kemampuan GoSentra, sekitar 10.000 baris per detik dari semua server bersama (diukur).
 - **Longgarkan lajunya**, hanya di server yang terus-menerus di atas 500 baris per detik; antrean sebesar apa pun lalu tetap penuh. Di blok yang sama, naikkan `<events_per_second>`, paling tinggi 1000 (di atas itu agent tidak mau start). Kalau masih kurang, ganti `<disabled>no</disabled>` menjadi `<disabled>yes</disabled>`: sekitar 1.800 baris per detik (diukur). Server ini lalu memakai porsi lebih besar dari kemampuan sekitar 10.000 baris per detik yang dibagi semua server, dan risiko koneksi putus di atas selalu berlaku.
@@ -83,7 +83,9 @@ Syslog bawaan BusyBox (Alpine) memotong baris di 256 byte, sehingga alamat di ba
 
 `/etc/gosentra/master.key` mengenkripsi key semua agent. Kalau disimpan bersama backup database, siapa pun yang mendapat backup itu bisa menyamar sebagai agent.
 
-Kalau hilang, semua agent harus didaftarkan ulang, dan `gosentra` menolak master key baru selama database lama masih ada (`the master key does not belong to this database`). Jalan keluarnya, dicoba sekali di container: buat master key baru seperti di komentar [gosentra.service](../deploy/systemd/gosentra.service), pindahkan database lama, lalu [beri setiap agent key baru](../deploy/agent/README.md#beri-key-baru). Log yang sudah tersimpan tidak terpengaruh.
+Backup terjadwal baru ada di fase 7. Sampai saat itu, hentikan `gosentra` dulu, lalu salin semua file `/var/lib/gosentra/gosentra.db*`. Menyalin `gosentra.db` saja selagi berjalan bisa menghasilkan backup yang hampir kosong: data terbaru masih di file `-wal` (di satu uji, 4 KiB berbanding 121 KiB).
+
+Kalau master key hilang, semua agent harus didaftarkan ulang, dan `gosentra` menolak master key baru selama database lama masih ada (`the master key does not belong to this database`). Jalan keluarnya, dicoba sekali di container: buat master key baru seperti di komentar [gosentra.service](../deploy/systemd/gosentra.service), pindahkan database lama, lalu [beri setiap agent key baru](../deploy/agent/README.md#beri-key-baru). Log yang sudah tersimpan tidak terpengaruh.
 
 ```
 sudo systemctl stop gosentra
@@ -202,7 +204,7 @@ Satu agent asli 4.14.12 dengan konfigurasi bawaan, tersambung, GoSentra dan Vict
 | 800 per detik, 5 detik | 3.484 dari 4.000 | | |
 | 1.000 per detik, 40 detik | 23.531 dan 23.720 dari 40.000 | 23.517 dari 40.000 | 40.000 dari 40.000 |
 
-- Tanpa keterangan jumlah, angka itu dari satu jalan. Angkanya berasal dari dua pengukuran terpisah, dan keduanya cocok.
+- Tanpa keterangan jumlah, angka itu dari satu jalan. Angkanya berasal dari dua pengukuran terpisah, dan keduanya cocok pada baris yang diukur dua kali. Baris 900 sekaligus serta 450, 600, dan 800 per detik hanya diukur sekali.
 - `drops` tepat: pada delapan lonjakan berturut-turut, 19.400 baris ditulis, 10.482 tersimpan, dan `drops` naik 8.918. `ossec.log` hanya memperingatkan sekali, walau antreannya penuh tujuh kali. Penghitung di GoSentra tetap 0.
 - Yang dibuang `client_buffer` tidak masuk `drops`. Agent melaporkannya sebagai pesan `Agent buffer`, tanpa jumlah.
 - Penyebab yang paling mungkin: pembaca log membaca file tiap 2 detik, jadi baris selama 2 detik masuk ke antrean sekaligus. Ini tidak dibuktikan.
@@ -312,5 +314,7 @@ Tidak satu pun menghalangi fase 2. Dicatat supaya tidak mengejutkan.
 | 5 | Blokir manual lewat Cloudflare dan FortiGate; kepercayaan pada header Cloudflare per situs |
 | 6 | FIM, inventory, dan konfigurasi agent dari pusat, termasuk menyimpan data yang sekarang hanya dihitung. Sampai saat itu, file log yang dibaca diatur di `ossec.conf` tiap server |
 | 7 | TLS untuk dashboard, backup, uji beban di CT Proxmox 2 vCPU / 2 GB, pilot |
+
+Keputusan yang diambil selama fase ini tanpa bertanya, dan sisa kecil yang ditunda, ada di [fase-1-keputusan.md](fase-1-keputusan.md).
 
 Status tiap butir dari fase 0 ada di [laporan gerbang fase 0](fase-0-gate.md#hal-yang-harus-ditangani-mulai-fase-1).
