@@ -33,7 +33,7 @@ Daftar range di atas per 29 Desember 2026, dari `https://www.cloudflare.com/ips-
   internal.example.internal_USE_REAL_IP=no
   ```
 
-- Untuk situs proxied, pasang Authenticated Origin Pulls dengan sertifikatmu sendiri (sertifikat bawaan Cloudflare hanya membuktikan request datang dari jaringan Cloudflare), atau cek dulu alamatnya di log event Cloudflare sebelum memblokir.
+- Untuk situs proxied, pasang Authenticated Origin Pulls dengan sertifikatmu sendiri (sertifikat bawaan Cloudflare hanya membuktikan request datang dari jaringan Cloudflare), atau cek dulu alamatnya di log event Cloudflare sebelum memblokir. Alamat yang tidak ada di log event itu tidak membuktikan apa-apa: isinya hanya request yang ditindak Cloudflare, bukan semua request.
 
 Ini hanya membetulkan log BunkerWeb; log server aplikasi di belakangnya tetap bisa menyebut alamat karangan untuk request seperti itu.
 
@@ -61,6 +61,8 @@ app.example.internal 203.0.113.7 - 0f1e2d3c - [30/Dec/2026:10:00:00 +0700] "GET 
 Biarkan `LOG_FORMAT` bawaan; GoSentra membacanya.
 
 ## 3. Ambil log dengan agent
+
+Memasang agent-nya sendiri ada di [deploy/agent](../agent/README.md). Naikkan juga `logcollector.queue_size` seperti di sana: scan atau serangan menulis banyak baris sekaligus, dan dengan bawaannya agent membuang sebagian besar.
 
 ### Paket Linux
 
@@ -102,6 +104,12 @@ Bawaannya log hanya keluar di `docker logs`. Agent butuh file biasa di host, jad
    }
    ```
 
-   Folder log harus dimiliki user container dengan mode `0755`; logrotate menolak folder yang bisa ditulis oleh grup selain root atau oleh semua orang. Coba dulu dengan `logrotate -f`, lalu pastikan baris baru masuk ke `access.log`.
+   Folder log harus dimiliki user container dengan mode `0755`; logrotate menolak folder yang bisa ditulis oleh grup selain root atau oleh semua orang. Coba dulu, lalu pastikan baris baru masuk ke `access.log` dan bukan ke `access.log.1`:
+
+   ```
+   sudo logrotate -f /etc/logrotate.d/bunkerweb-docker
+   ```
+
+   Konfigurasi dan perintah ini dicoba sekali dengan nginx biasa di Debian 12, dengan pengganti untuk `docker exec`; belum dengan container BunkerWeb.
 
 Sesudah ini `docker logs` tidak lagi memuat access log. Jangan arahkan agent ke file JSON log Docker atau ke syslog: barisnya terbungkus format lain dan tidak terbaca field-nya.
