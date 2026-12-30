@@ -23,20 +23,19 @@ log_target() {
 }
 
 wait_for_agent
-tolerate_since=$(agent_disconnects)
+expect_disconnect
 
 start_outage backpressure 10 120
 wait_for 60 "event queue full" queue_is_full
 pass "event queue full"
 # It waits 60 seconds from the last answer, which can have come just before the
 # queue was full.
-wait_for 120 "agent offline" agent_has_given_up
+wait_for 120 "agent offline" disconnected_once 'Server unavailable'
 pass "agent offline"
 end_outage
-agent_is_connected || fail "the agent has not connected again"
-pass "agent connected again"
 
 wait_for 90 "agent has read all lines" agent_has_read_all
 drops=$(log_target '.targets[] | select(.name == "agent") | .drops')
 [[ $drops == 0 ]] || fail "lines dropped by the agent: $drops"
 pass "no line dropped by the agent"
+check_disconnect 'Server unavailable'

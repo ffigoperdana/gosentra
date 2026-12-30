@@ -21,7 +21,7 @@ services:
       - GOSENTRA_AGENT_IDLE_TIMEOUT
       - GOSENTRA_EVENT_QUEUE_BYTES
     volumes:
-      - ./.out/${E2E_SCENARIO:?run scripts/e2e.ps1}/master.key:/run/master.key:ro
+      - ./.out/secrets/${E2E_SCENARIO:?run scripts/e2e.ps1}/master.key:/run/master.key:ro
       - ./.out/${E2E_SCENARIO}:/out
       # A volume, because SQLite shares memory between processes through a file
       # next to the database, which a directory of a Windows host may not support.
@@ -47,7 +47,7 @@ services:
     cap_add: [NET_ADMIN]
     depends_on: [gosentra]
     volumes:
-      - ./.out/${E2E_SCENARIO}/enroll.token:/run/enroll.token:ro
+      - ./.out/secrets/${E2E_SCENARIO}/enroll.token:/run/enroll.token:ro
       - testlogs:/var/log/test
       - ossec-logs:/var/ossec/logs
       - rids:/var/ossec/queue/rids

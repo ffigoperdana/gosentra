@@ -1,10 +1,12 @@
 # Runs the end-to-end scenarios of tests/e2e against a real Wazuh agent, all at
 # the same time, each in a compose project of its own. Exits 0 only if all pass.
-# What a scenario leaves behind is in tests/e2e/.out/<scenario>/.
+# What a scenario leaves behind is in tests/e2e/.out/<scenario>/. After
+# -TimeoutSeconds, those that still run have failed.
 #
 # docker writes its progress to stderr, so only $LASTEXITCODE tells whether a
-# command failed.
-param([string[]]$Scenario)
+# command failed. A docker command can also hang, so each one runs in a job that
+# is not waited for longer than a limit.
+param([string[]]$Scenario, [int]$TimeoutSeconds = 900)
 
 $all = 'base', 'outage', 'backpressure', 'freeze', 'offline'
 # `powershell -File` passes a list as one word.
@@ -20,15 +22,48 @@ if ($unknown) {
 $root = Split-Path -Parent $PSScriptRoot
 $composeFile = Join-Path $root 'tests\e2e\compose.yml'
 
-function Assert-LastExitCode([string]$Step) {
-    if ($LASTEXITCODE -ne 0) { throw "$Step failed with exit code $LASTEXITCODE" }
+# Prints what the job writes until it ends. Throws if it fails or takes longer
+# than this many seconds.
+function Complete-Job($Job, [int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        $ended = Wait-Job $Job -Timeout 1
+        Receive-Job $Job -ErrorAction Continue
+    } until ($ended -or (Get-Date) -ge $deadline)
+    if (-not $ended) { throw "$($Job.Name) has not ended within $Seconds seconds" }
+    if ($Job.State -ne 'Completed') { throw "$($Job.Name) failed" }
 }
 
-# Removes all that a scenario has in docker. Nothing in there is worth waiting
+$runDocker = {
+    param([string[]]$Arguments)
+    docker @Arguments 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) { throw "docker $Arguments failed with exit code $LASTEXITCODE" }
+}
+
+function Invoke-Build([string[]]$Arguments) {
+    $job = Start-Job -Name "docker $Arguments" -ScriptBlock $runDocker -ArgumentList (, $Arguments)
+    $script:jobs += $job
+    Complete-Job $job 1800
+}
+
+# Removes all that the scenarios have in docker. Nothing in there is worth waiting
 # for, the logs are saved before.
-function Remove-Project([string]$Name) {
-    $env:E2E_SCENARIO = $Name
-    docker compose -p "gosentra-e2e-$Name" -f $composeFile down -v -t 0
+function Remove-Projects {
+    $down = @($Scenario | ForEach-Object {
+            $env:E2E_SCENARIO = $_
+            $arguments = 'compose', '-p', "gosentra-e2e-$_", '-f', $composeFile, 'down', '-v', '-t', '0'
+            Start-Job -Name "docker $arguments" -ScriptBlock $runDocker -ArgumentList (, $arguments)
+        })
+    $errors = @()
+    try {
+        foreach ($job in $down) {
+            try { Complete-Job $job 120 } catch { $errors += "$_" }
+        }
+    }
+    finally {
+        $down | Remove-Job -Force
+    }
+    if ($errors) { throw ($errors -join '; ') }
 }
 
 # Runs one scenario in a job, which fails if the scenario does. A job is a process
@@ -36,8 +71,9 @@ function Remove-Project([string]$Name) {
 $runScenario = {
     param([string]$Name, [string]$Root, [string]$ComposeFile)
 
-    $out = Join-Path $Root "tests\e2e\.out\$Name"
-    $steps = Join-Path $out 'steps'
+    $steps = Join-Path $Root "tests\e2e\.out\$Name\steps"
+    # Not in the folder that the containers can write to.
+    $secrets = Join-Path $Root "tests\e2e\.out\secrets\$Name"
     # -p, because COMPOSE_PROJECT_NAME would override the project.
     $compose = 'compose', '-p', "gosentra-e2e-$Name", '-f', $ComposeFile
     $env:E2E_SCENARIO = $Name
@@ -55,12 +91,17 @@ $runScenario = {
     }
 
     # Runs the docker commands that the runner asks for, see `host` in
-    # tests/e2e/runner/lib.sh.
+    # tests/e2e/runner/lib.sh. Only those that a scenario needs, because the
+    # runner is a container and docker controls this machine.
+    $allowed = 'pause', 'unpause', 'stop', 'start', 'restart', 'kill', 'exec', 'logs'
     function Invoke-Request {
         foreach ($request in @(Get-ChildItem $steps -Filter '*.ask' -ErrorAction SilentlyContinue)) {
             $step = Join-Path $steps $request.BaseName
             $arguments = @(Get-Content $request.FullName -ErrorAction Stop)
             Move-Item $request.FullName "$step.args" -ErrorAction Stop
+            if ($arguments[0] -cnotin $allowed) {
+                throw "FAIL the runner may not run: docker compose $arguments"
+            }
             $output = @(docker @compose @arguments 2>&1 | ForEach-Object { "$_`n" })
             $exitCode = $LASTEXITCODE
             [IO.File]::WriteAllText("$step.out", -join $output)
@@ -69,64 +110,76 @@ $runScenario = {
         }
     }
 
-    try {
-        $bytes = New-Object byte[] 32
-        [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-        $masterKey = -join ($bytes | ForEach-Object { $_.ToString('x2') })
-        [IO.File]::WriteAllText((Join-Path $out 'master.key'), "$masterKey`n")
+    $bytes = New-Object byte[] 32
+    [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $masterKey = -join ($bytes | ForEach-Object { $_.ToString('x2') })
+    [IO.File]::WriteAllText((Join-Path $secrets 'master.key'), "$masterKey`n")
 
-        Invoke-Docker @compose up -d gosentra | Out-Null
-        # A second process next to the running server, as for an operator. The
-        # token is the only such line, the others are notes.
-        $token = @(Invoke-Docker @compose run --rm -T gosentra token create --data-dir=/data) -cmatch '^[A-Za-z0-9]{32}$'
-        if ($token.Count -ne 1) { throw 'gosentra token create did not print a token' }
-        [IO.File]::WriteAllText((Join-Path $out 'enroll.token'), "$token`n")
-        Invoke-Docker @compose up -d | Out-Null
+    Invoke-Docker @compose up -d gosentra | Out-Null
+    # A second process next to the running server, as for an operator. The
+    # token is the only such line, the others are notes.
+    $token = @(Invoke-Docker @compose run --rm -T gosentra token create --data-dir=/data) -cmatch '^[A-Za-z0-9]{32}$'
+    if ($token.Count -ne 1) { throw 'gosentra token create did not print a token' }
+    [IO.File]::WriteAllText((Join-Path $secrets 'enroll.token'), "$token`n")
+    Invoke-Docker @compose up -d | Out-Null
 
-        $runner = Invoke-Docker @compose ps -a -q runner
-        do {
-            Start-Sleep -Milliseconds 200
-            Invoke-Request
-            $state = "$(Invoke-Docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' $runner)"
-        } while ($state -match '^running ')
-        if ($state -ne 'exited 0') { throw "the runner ended as '$state'" }
-    }
-    finally {
-        # Also after a failure, because the containers are removed next.
-        docker @compose logs --no-color 2>&1 | ForEach-Object { "$_" } |
-            Out-File (Join-Path $out 'compose.log') -Encoding utf8
-        docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log') 2>&1 | Out-Null
-        docker @compose logs --no-color --no-log-prefix runner 2>&1 | ForEach-Object { "$_" }
-    }
+    $runner = Invoke-Docker @compose ps -a -q runner
+    do {
+        Start-Sleep -Milliseconds 200
+        Invoke-Request
+        $state = "$(Invoke-Docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' $runner)"
+    } while ($state -match '^running ')
+    if ($state -ne 'exited 0') { throw "the runner ended as '$state'" }
+}
+
+# Saves the logs of a scenario, however it ended, and prints that of the runner.
+$saveLogs = {
+    param([string]$Name, [string]$Root, [string]$ComposeFile)
+
+    $out = Join-Path $Root "tests\e2e\.out\$Name"
+    $compose = 'compose', '-p', "gosentra-e2e-$Name", '-f', $ComposeFile
+    $env:E2E_SCENARIO = $Name
+    docker @compose logs --no-color --no-log-prefix runner 2>&1 | ForEach-Object { "$_" }
+    docker @compose logs --no-color 2>&1 | ForEach-Object { "$_" } |
+        Out-File (Join-Path $out 'compose.log') -Encoding utf8
+    docker @compose cp agent:/var/ossec/logs/ossec.log (Join-Path $out 'ossec.log') 2>&1 | Out-Null
 }
 
 $code = 1
 $jobs = @()
 try {
+    # Containers left by an interrupted run would still use the files in .out.
+    Remove-Projects
     foreach ($name in $Scenario) {
-        # Containers left by an interrupted run would still use the files in .out.
-        Remove-Project $name
-        Assert-LastExitCode 'docker compose down'
-        $out = Join-Path $root "tests\e2e\.out\$name"
-        if (Test-Path $out) { Remove-Item $out -Recurse -Force -ErrorAction Stop }
-        New-Item -ItemType Directory $out -ErrorAction Stop | Out-Null
+        foreach ($folder in "tests\e2e\.out\$name", "tests\e2e\.out\secrets\$name") {
+            $path = Join-Path $root $folder
+            if (Test-Path $path) { Remove-Item $path -Recurse -Force -ErrorAction Stop }
+            New-Item -ItemType Directory $path -ErrorAction Stop | Out-Null
+        }
     }
 
-    docker build -t gosentra:dev $root
-    Assert-LastExitCode 'docker build'
-    docker compose -p gosentra-e2e -f $composeFile build
-    Assert-LastExitCode 'docker compose build'
+    Invoke-Build 'build', '-t', 'gosentra:dev', $root
+    Invoke-Build 'compose', '-p', 'gosentra-e2e', '-f', $composeFile, 'build'
 
-    $jobs = @($Scenario | ForEach-Object {
+    $started = Get-Date
+    $running = @($Scenario | ForEach-Object {
             Start-Job -Name $_ -ScriptBlock $runScenario -ArgumentList $_, $root, $composeFile
         })
+    $jobs += $running
     $failed = @()
-    foreach ($job in $jobs) {
-        Wait-Job $job | Out-Null
+    foreach ($job in $running) {
+        $left = $TimeoutSeconds - ((Get-Date) - $started).TotalSeconds
+        $ended = Wait-Job $job -Timeout ([Math]::Max(1, $left))
         Write-Host "`n=== $($job.Name)"
+        $logs = Start-Job -Name "saving the logs of $($job.Name)" -ScriptBlock $saveLogs `
+            -ArgumentList $job.Name, $root, $composeFile
+        $jobs += $logs
+        try { Complete-Job $logs 60 } catch { Write-Host "FAIL $_" }
         Receive-Job $job -ErrorAction Continue
+        if (-not $ended) { Write-Host "FAIL $($job.Name) has not ended within $TimeoutSeconds seconds" }
         if ($job.State -ne 'Completed') { $failed += $job.Name }
-        $took = $job.PSEndTime - $job.PSBeginTime
+        $end = if ($ended) { $job.PSEndTime } else { Get-Date }
+        $took = $end - $job.PSBeginTime
         Write-Host ('=== {0}: {1} after {2:N0}s' -f $job.Name, $job.State, $took.TotalSeconds)
     }
     if ($failed) { throw "failed: $($failed -join ', ')" }
@@ -137,9 +190,15 @@ catch {
     Write-Host "`ne2e: $_"
 }
 finally {
-    # Still running only if this script was interrupted.
+    # Some still run if they hang or if this script was interrupted.
     $jobs | Remove-Job -Force
-    foreach ($name in $Scenario) { Remove-Project $name }
+    try {
+        Remove-Projects
+    }
+    catch {
+        Write-Host "e2e: not everything is removed: $_"
+        $code = 1
+    }
     Remove-Item Env:E2E_SCENARIO
 }
 exit $code

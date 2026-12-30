@@ -4,7 +4,7 @@
 source "${BASH_SOURCE[0]%/*}/lib.sh"
 
 wait_for_agent
-tolerate_since=$(agent_disconnects)
+expect_disconnect
 
 # Goes on for 5 seconds after the pause.
 write_lines freeze 850 10 &
@@ -16,10 +16,9 @@ host unpause gosentra
 wait "$writer"
 check_lines 120 freeze
 # Otherwise this would not have been a test of the connection that is replaced.
-agent_has_given_up || fail "the agent has not given up its connection"
-pass "agent has given up its connection and connected again"
+check_disconnect 'Server unavailable'
 
-tolerate_since=$(agent_disconnects)
+expect_disconnect
 write_lines restart 300 10 &
 writer=$!
 wait_for 30 "first lines stored" is_stored restart
@@ -27,6 +26,7 @@ check_metrics before-restart
 host restart gosentra
 wait "$writer"
 check_lines 120 restart
+check_disconnect 'Lost connection with manager'
 
 # The counters start again with the process, so its last ones are only in the log.
 save_gosentra_log

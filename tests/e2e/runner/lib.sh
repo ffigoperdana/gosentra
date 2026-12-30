@@ -1,5 +1,5 @@
-# What the scenarios share. Each of them sources this file first. Whatever goes
-# wrong, there is a line that starts with FAIL.
+# What the scenarios share. Each of them sources this file first. One that does
+# not succeed prints a line that starts with FAIL, see `finish`.
 
 set -Eeuo pipefail
 # So that all lines come out in their order.
@@ -13,10 +13,10 @@ agent_name=e2e-agent
 nginx_log=/var/log/test/nginx-access.log
 srcip=203.0.113.7
 out=/out
-# How often the agent has given up its connection before a scenario makes it do
-# so. From then on, check_lines tolerates what the agent itself loses with a
-# connection. Empty: no line may be missing.
-tolerate_since=
+# How often the agent had lost its connection when the phase of the scenario
+# began that makes it do so once. check_lines then tolerates what the agent
+# itself loses with a connection. Empty: no line may be missing.
+disconnects_before=
 
 fail() {
     echo "FAIL $* (at ${SECONDS}s)" >&2
@@ -156,42 +156,52 @@ check_lines() {
     [[ -z $unknown ]] || fail "lines of $prefix were stored but not written: $unknown"
     missing=$(wc -l < "$out/$prefix.missing")
     if ((missing > 0)); then
-        [[ -n $tolerate_since ]] && is_lost_by_agent "$prefix" \
+        [[ -n $disconnects_before ]] && is_lost_by_agent "$prefix" \
             || fail "$missing of $written lines of $prefix are missing: $(ranges < "$out/$prefix.missing")"
     fi
     pass "lines of $prefix stored"
 }
 
-# How often the agent has given up its connection, by its own log.
+# How often the agent has lost its connection, by its own log.
 agent_disconnects() {
     grep -c 'Setting lock' /ossec-logs/ossec.log || true
 }
 
-agent_has_given_up() {
-    (($(agent_disconnects) > tolerate_since))
+# expect_disconnect
+# Begins a phase that makes the agent lose its connection once.
+expect_disconnect() {
+    disconnects_before=$(agent_disconnects)
+}
+
+# disconnected_once <reason>
+# Whether the agent has lost its connection once in this phase, and why.
+disconnected_once() {
+    (($(agent_disconnects) == disconnects_before + 1)) \
+        && grep 'Setting lock' /ossec-logs/ossec.log | tail -n 1 | grep -qF "$1"
+}
+
+# check_disconnect <reason>
+# Ends the phase.
+check_disconnect() {
+    if ! disconnected_once "$1"; then
+        grep 'Setting lock' /ossec-logs/ossec.log || true
+        fail "the agent has not lost its connection exactly once in this phase, with '$1'"
+    fi
+    agent_is_connected || fail "the agent has not connected again"
+    pass "agent lost its connection once ($1) and connected again"
 }
 
 # is_lost_by_agent <prefix>
-# Whether the missing lines can be those that the agent loses when it gives up a
-# connection, see section 7 of docs/protocol/wazuh-4.14.md: the one that it is
-# just sending, or two if gosentra has got a part of a message. That gosentra
-# has read everything else, check_metrics ensures.
+# Whether the missing lines can be those that the agent loses with the one
+# connection of this phase, see section 7 of docs/protocol/wazuh-4.14.md: the one
+# that it is just sending, or two if gosentra has got a part of a message. That
+# gosentra has read everything else, check_metrics ensures.
 is_lost_by_agent() {
-    local missing=$out/$1.missing disconnects truncated longest=1 range
-    disconnects=$(($(agent_disconnects) - tolerate_since))
+    local missing=$out/$1.missing truncated
+    (($(agent_disconnects) == disconnects_before + 1)) || return
     truncated=$(curl -fsS --max-time 5 "$api/metrics" | dropped_events truncated) || return
-    if ((truncated > 0)); then
-        longest=2
-    fi
-    (($(wc -l < "$missing") <= disconnects + truncated)) || return
-    for range in $(ranges < "$missing"); do
-        # Of a single line, both ends are the same.
-        ((10#${range#*-} - 10#${range%-*} < longest)) || return
-    done
-    for range in $(ranges < "$missing"); do
-        echo "NOTE $range of $1 is missing, lost by the agent when it gave up a connection" \
-            "(disconnects: $disconnects, of these within a message: $truncated)"
-    done
+    (($(wc -l < "$missing") <= (truncated ? 2 : 1))) || return
+    echo "NOTE $(ranges < "$missing")of $1 missing, lost by the agent with its connection"
 }
 
 # dropped_events <reason>
@@ -202,7 +212,8 @@ dropped_events() {
 }
 
 # check_metrics <name>
-# Prints and saves what the running gosentra has counted. No line may be lost.
+# Prints and saves what the running gosentra has counted. No line may be lost,
+# except by an agent that gives up its connection within a message.
 check_metrics() {
     local file=$out/metrics-$1.txt dropped tolerated=0
     curl -fsS --max-time 5 "$api/metrics" > "$file"
@@ -210,9 +221,9 @@ check_metrics() {
     awk '$1 == "gosentra_cgroup_memory_peak_bytes" { printf "memory peak %.1f MiB\n", $2 / 1048576 }' "$file"
     # Without a single counter, nobody would have counted.
     dropped=$(awk '/^gosentra_events_dropped_total/ { n++; sum += $2 } END { print n ? sum : "unknown" }' "$file")
-    if [[ -n $tolerate_since ]]; then
-        # What this stands for, check_lines has examined.
-        tolerated=$(dropped_events truncated < "$file")
+    if [[ -n $disconnects_before && $(dropped_events truncated < "$file") == 1 ]]; then
+        echo "NOTE the agent has given up its connection within a message"
+        tolerated=1
     fi
     [[ $dropped == "$tolerated" ]] || fail "lines dropped by gosentra: $dropped"
 }
@@ -260,6 +271,10 @@ finish() {
     echo "$(($(agent_connections) - 1)) reconnects of the agent"
     # What the agent loses on its side, gosentra cannot count.
     grep -E 'may be lost|Partial write' /ossec-logs/ossec.log
-    ((status)) || pass "scenario finished"
+    if ((status)); then
+        echo "FAIL scenario ended with status $status (at ${SECONDS}s)"
+    else
+        pass "scenario finished"
+    fi
     exit "$status"
 }
